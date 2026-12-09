@@ -2,6 +2,7 @@ import cfg from "../../lib/config/config.js"
 import fetch from "node-fetch"
 import { WebSocket } from "ws"
 import { fileTypeFromBuffer } from "file-type"
+import { botKey } from "../../lib/security/identity.js"
 
 Bot.adapter.push(
   new (class SatoriAdapter {
@@ -9,8 +10,8 @@ Bot.adapter.push(
     name = "Satori"
     path = this.name
     timeout = 60000
-    sessionSn = 0
     ws = null
+    readyWs = null
     heartbeatTimer = null
     reconnectTimer = null
 
@@ -31,85 +32,30 @@ Bot.adapter.push(
       return Bot.String(msg).replace(/base64:\/\/.*?(,|]|")/g, "base64://...$1")
     }
 
-    async sendApi(method, params = {}, selfId) {
+    async sendApi(method, params = {}, selfId, bot = Bot.connections.get(this.ws, this, selfId)) {
+      if (!bot || !Bot.connections.current(bot)) throw new Error("Satori 登录无效或已断开")
       const url = `${this.httpEndpoint}/${method}`
       const headers = {
         "Content-Type": "application/json",
+        "Satori-Platform": bot.platform,
+        "Satori-User-ID": bot.self_id,
       }
-
-      let bot = Bot.bots[selfId]
-      // 如果指定的bot不存在，尝试查找一个可用的bot
-      if (!bot || bot.adapter !== this) {
-        const availableBots = Object.values(Bot.bots).filter(b => b.adapter === this)
-        if (availableBots.length > 0) {
-          bot = availableBots[0]
-          Bot.makeLog(
-            "warn",
-            `使用替代bot ${bot.self_id} 发送API请求，原bot ${selfId} 不存在`,
-            "Satori",
-          )
-        }
-      }
-
-      if (bot && bot.adapter === this) {
-        headers["Satori-Platform"] = bot.platform
-        headers["Satori-User-ID"] = bot.self_id
-      } else {
-        headers["Satori-Platform"] = this.platform
-        if (selfId) {
-          headers["Satori-User-ID"] = selfId
-        } else {
-          Bot.makeLog("error", "缺少 self_id，无法调用 API: " + method, "Satori")
-          throw new Error("缺少 self_id，无法调用 API")
-        }
-      }
-
-      // token 是可选的
-      if (this.token) {
-        headers["Authorization"] = `Bearer ${this.token}`
-      }
+      if (this.token) headers.Authorization = `Bearer ${this.token}`
+      const signal = Bot.connections.botSignal(bot)
+      if (!signal) throw new Error("Satori 登录已断开")
 
       try {
         const response = await fetch(url, {
           method: "POST",
           headers,
           body: JSON.stringify(params),
-          signal: AbortSignal.timeout(this.timeout),
+          signal: AbortSignal.any([signal, AbortSignal.timeout(this.timeout)]),
+          redirect: "error",
         })
-
-        if (!response.ok) {
-          const errorText = await response.text()
-          Bot.makeLog(
-            "error",
-            [`HTTP ${response.status}: ${response.statusText}`, errorText],
-            "Satori",
-          )
-
-          if (response.status === 403) {
-            if (errorText.includes("login not found")) {
-              Bot.makeLog(
-                "error",
-                [
-                  "找不到登录会话：",
-                  `self_id (${selfId}) `,
-                  `当前可用的登录: ${Object.keys(Bot.bots)
-                    .filter(id => Bot.bots[id].adapter === this)
-                    .join(", ")}`,
-                  `使用的平台: ${headers["Satori-Platform"]}`,
-                ],
-                "Satori",
-              )
-            }
-          }
-
-          throw new Error(`HTTP ${response.status}: ${response.statusText}`)
-        }
-
-        const result = await response.json()
-        return result
-      } catch (err) {
-        Bot.makeLog("error", ["Satori HTTP API 请求失败", method, params, err], selfId || "Unknown")
-        throw err
+        if (!response.ok) throw new Error("Satori API 请求失败")
+        return await response.json()
+      } catch {
+        throw new Error("Satori API 请求失败或登录已断开")
       }
     }
 
@@ -211,18 +157,15 @@ Bot.adapter.push(
       return elements.join("")
     }
 
-    async sendMsg(msg, channelId, selfId) {
+    async sendMsg(msg, channelId, selfId, bot = Bot.connections.get(this.ws, this, selfId)) {
+      if (!bot) throw new Error("Satori 登录无效或已断开")
       const content = await this.makeSatoriElements(msg)
       if (!content.trim()) return
 
-      return await this.sendApi(
-        "message.create",
-        {
-          channel_id: channelId,
-          content,
-        },
-        selfId,
-      )
+      return await bot.sendApi("message.create", {
+        channel_id: channelId,
+        content,
+      })
     }
 
     async sendFriendMsg(data, msg) {
@@ -237,13 +180,9 @@ Bot.adapter.push(
 
       if (!channelId || channelId === data.user_id) {
         try {
-          const channel = await this.sendApi(
-            "user.channel.create",
-            {
-              user_id: data.user_id,
-            },
-            data.self_id,
-          )
+          const channel = await data.bot.sendApi("user.channel.create", {
+            user_id: data.user_id,
+          })
           channelId = channel.id
         } catch (err) {
           Bot.makeLog(
@@ -255,7 +194,7 @@ Bot.adapter.push(
         }
       }
 
-      return this.sendMsg(msg, channelId, data.self_id)
+      return this.sendMsg(msg, channelId, data.self_id, data.bot)
     }
 
     sendGroupMsg(data, msg) {
@@ -265,7 +204,7 @@ Bot.adapter.push(
         `${data.self_id} => ${data.group_id}`,
         true,
       )
-      return this.sendMsg(msg, data.channel_id || data.group_id, data.self_id)
+      return this.sendMsg(msg, data.channel_id || data.group_id, data.self_id, data.bot)
     }
 
     sendGuildMsg(data, msg) {
@@ -275,7 +214,7 @@ Bot.adapter.push(
         `${data.self_id} => ${data.guild_id}-${data.channel_id}`,
         true,
       )
-      return this.sendMsg(msg, data.channel_id, data.self_id)
+      return this.sendMsg(msg, data.channel_id, data.self_id, data.bot)
     }
 
     async recallMsg(data, message_id) {
@@ -284,14 +223,10 @@ Bot.adapter.push(
       const msgs = []
       for (const id of message_id) {
         try {
-          await this.sendApi(
-            "message.delete",
-            {
-              channel_id: data.channel_id,
-              message_id: id,
-            },
-            data.self_id,
-          )
+          await data.bot.sendApi("message.delete", {
+            channel_id: data.channel_id,
+            message_id: id,
+          })
           msgs.push({ success: true, message_id: id })
         } catch (err) {
           msgs.push({ success: false, message_id: id, error: err })
@@ -419,11 +354,11 @@ Bot.adapter.push(
       msg.bot = bot
 
       if (msg.message_type === "group" && msg.group_id) {
-        msg.group = this.pickGroup({ bot }, msg.group_id)
+        msg.group = this.pickGroup({ bot, channel_id: msg.channel_id }, msg.group_id)
       }
 
       if (msg.message_type === "private" && msg.user_id) {
-        msg.friend = this.pickFriend({ bot }, msg.user_id)
+        msg.friend = this.pickFriend({ bot, channel_id: msg.channel_id }, msg.user_id)
       }
 
       return msg
@@ -453,7 +388,7 @@ Bot.adapter.push(
           Bot.makeLog("warn", `未知消息类型：${data.message_type}`, data.self_id)
       }
 
-      Bot.em(`${data.post_type}.${data.message_type}`, data)
+      Bot.connections.dispatch(data.bot.ws, this, `${data.post_type}.${data.message_type}`, data)
     }
 
     pickFriend(data, user_id) {
@@ -506,11 +441,12 @@ Bot.adapter.push(
       }
     }
 
-    makeBot(login) {
+    makeBot(login, ws, platform) {
       const bot = {
         uin: login.user?.id,
         self_id: login.user?.id,
-        platform: login.platform || this.platform,
+        ws,
+        platform,
         status: login.status,
         adapter: this,
         stat: { sent: 0, recv: 0 },
@@ -524,7 +460,7 @@ Bot.adapter.push(
         gml: new Map(),
       }
 
-      bot.sendApi = (method, params) => this.sendApi(method, params, bot.self_id)
+      bot.sendApi = (method, params) => this.sendApi(method, params, bot.self_id, bot)
       bot.sendFriendMsg = msg => this.sendFriendMsg({ ...msg, bot }, msg.message)
       bot.sendGroupMsg = msg => this.sendGroupMsg({ ...msg, bot }, msg.message)
       bot.sendGuildMsg = msg => this.sendGuildMsg({ ...msg, bot }, msg.message)
@@ -538,26 +474,35 @@ Bot.adapter.push(
       return bot
     }
 
-    ensureBot(login) {
-      if (!login || !login.user?.id) {
-        return null
+    loginScope(login) {
+      const platform = botKey(login?.platform ?? this.platform)
+      if (platform) return `${this.path}/${platform}`
+    }
+
+    ensureBot(login, ws) {
+      const scope = this.loginScope(login)
+      const selfId = login?.user?.id
+      if (!scope || selfId == null) return
+      if (login.status === 0) {
+        const existing = Bot.connections.get(ws, this, selfId, scope)
+        if (existing) Bot.connections.remove(ws, this, selfId, existing)
+        return
       }
-
-      const selfId = login.user.id
-      let bot = Bot.bots[selfId]
-
-      if (!bot || bot.adapter !== this) {
-        bot = this.makeBot(login)
-        Bot.bots[bot.self_id] = bot
-        if (!Bot.uin.includes(bot.self_id)) Bot.uin.push(bot.self_id)
+      const registration = Bot.connections.reserve(
+        ws,
+        this,
+        selfId,
+        () => this.makeBot(login, ws, scope.split("/").at(-1)),
+        scope,
+      )
+      if (!registration) return
+      const { bot, fresh } = registration
+      bot.status = login.status
+      if (fresh && Bot.connections.ready(ws, this, bot)) {
+        Bot.connections.dispatch(ws, this, `connect.${selfId}`, { self_id: selfId })
         Bot.emit("online", bot)
-        Bot.makeLog("mark", `注册Satori bot: ${bot.self_id}`, "Satori")
-      } else {
-        // 更新现有bot的状态信息
-        bot.status = login.status
-        bot.platform = login.platform || this.platform
+        Bot.makeLog("mark", "Satori Bot 已连接", selfId)
       }
-
       return bot
     }
 
@@ -571,26 +516,42 @@ Bot.adapter.push(
       }
       if (oldWs) {
         this.stopHeartbeat()
-        oldWs.close()
+        Bot.cleanupBotConnection(oldWs)
+        oldWs.terminate()
       }
+      this.readyWs = null
 
-      Bot.makeLog("info", `Satori WebSocket: ${this.wsEndpoint}`, "Satori")
-
-      const ws = new WebSocket(this.wsEndpoint)
+      let ws
+      try {
+        ws = new WebSocket(this.wsEndpoint, { handshakeTimeout: 15000 })
+      } catch {
+        Bot.makeLog("error", "Satori WebSocket 地址无效", "Satori")
+        return
+      }
       this.ws = ws
+      let readyTimer
 
       ws.on("open", () => {
         Bot.makeLog("mark", "Satori WebSocket 连接成功", "Satori")
         if (this.ws !== ws) return
 
-        const identifyBody = {
-          sn: this.sessionSn,
-        }
+        const identifyBody = {}
 
         if (this.token) {
           identifyBody.token = this.token
         }
 
+        if (
+          !Bot.connections.open(ws, this, {
+            message: raw => {
+              if (this.ws !== ws) return
+              this.handleWebSocketMessage(JSON.parse(raw), ws)
+              if (this.readyWs === ws) clearTimeout(readyTimer)
+            },
+          })
+        )
+          return
+        readyTimer = setTimeout(() => Bot.connections.terminate(ws, this), 15000).unref()
         ws.send(
           JSON.stringify({
             op: 3, // IDENTIFY
@@ -601,38 +562,13 @@ Bot.adapter.push(
         this.startHeartbeat(ws)
       })
 
-      ws.on("message", data => {
-        try {
-          const message = JSON.parse(data.toString())
-          if (this.ws !== ws) return
-          this.handleWebSocketMessage(message)
-        } catch (err) {
-          Bot.makeLog("error", ["WebSocket 消息解析失败", err], "Satori")
-        }
-      })
-
-      ws.on("close", (code, reason) => {
-        Bot.makeLog("warn", `Satori WebSocket 连接关闭: ${code} ${reason}`, "Satori")
+      ws.once("close", () => {
+        clearTimeout(readyTimer)
+        Bot.cleanupBotConnection(ws)
         if (this.ws !== ws) return
         this.stopHeartbeat()
         this.ws = null
-
-        // 清理
-        const botsToRemove = []
-        for (const [self_id, bot] of Object.entries(Bot.bots)) {
-          if (bot.adapter === this) {
-            botsToRemove.push(self_id)
-          }
-        }
-
-        for (const self_id of botsToRemove) {
-          delete Bot.bots[self_id]
-          for (let i = Bot.uin.length - 1; i >= 0; i--)
-            if (Bot.uin[i] == self_id) Bot.uin.splice(i, 1)
-          if (Bot.uin.now == self_id) delete Bot.uin.now
-          Bot.makeLog("mark", `${this.name}(${this.id}) 已断开`, `${self_id}`, true)
-          Bot.emit("offline", { self_id })
-        }
+        this.readyWs = null
 
         // 重连
         this.reconnectTimer = setTimeout(() => {
@@ -641,88 +577,48 @@ Bot.adapter.push(
             Bot.makeLog("info", "尝试重连 Satori WebSocket", "Satori")
             this.connectWebSocket()
           }
-        }, 5000)
+        }, 5000).unref()
       })
 
-      ws.on("error", err => {
-        Bot.makeLog("error", ["Satori WebSocket 错误", err], "Satori")
+      ws.on("error", () => {
+        Bot.makeLog("error", "Satori WebSocket 连接失败", "Satori")
+        Bot.connections.terminate(ws, this)
       })
     }
 
-    handleWebSocketMessage(message) {
-      switch (message.op) {
+    handleWebSocketMessage(message, ws) {
+      if (ws !== this.ws || !Bot.connections.signal(ws, this)) return
+      switch (message?.op) {
         case 0: // EVENT
-          if (message.body) {
+          if (this.readyWs === ws && message.body) {
             const event = message.body
-            this.sessionSn = event.sn || this.sessionSn
-
-            if (event.type?.startsWith("message-")) {
-              const loginId = event.login?.user?.id
-              let bot = Bot.bots[loginId]
-
-              if (!bot || bot.adapter !== this) {
-                if (event.login && event.login.user?.id) {
-                  bot = this.ensureBot(event.login)
-                } else {
-                  const availableBots = Object.values(Bot.bots).filter(b => b.adapter === this)
-                  if (availableBots.length > 0) {
-                    bot = availableBots[0]
-                  }
-                }
-              }
-
-              if (bot && bot.adapter === this) {
+            if (event.type === "login-added" || event.type === "login-updated") {
+              this.ensureBot(event.login, ws)
+            } else if (event.type === "login-removed") {
+              const scope = this.loginScope(event.login)
+              const id = event.login?.user?.id
+              const bot = scope && Bot.connections.get(ws, this, id, scope)
+              if (bot) Bot.connections.remove(ws, this, id, bot)
+            } else if (event.type === "message-created") {
+              const scope = this.loginScope(event.login)
+              const bot = scope && Bot.connections.get(ws, this, event.login?.user?.id, scope)
+              if (bot) {
                 const yunzaiMsg = this.makeMsg(event)
                 this.makeArray(yunzaiMsg, bot)
                 this.makeMessage(yunzaiMsg)
-              } else {
-                Bot.makeLog(
-                  "error",
-                  [
-                    "无法找到或创建对应的 bot 实例",
-                    {
-                      loginId,
-                      eventType: event.type,
-                      availableBots: Object.keys(Bot.bots).filter(
-                        id => Bot.bots[id].adapter === this,
-                      ),
-                    },
-                  ],
-                  "Satori",
-                )
               }
             }
           }
           break
 
         case 2: // PONG
+          this.awaitingPong = false
           break
 
         case 4: // READY
-          if (message.body?.logins) {
-            const loginIds = []
-
-            for (const login of message.body.logins) {
-              if (login.user?.id) {
-                const bot = this.ensureBot(login)
-                if (bot) {
-                  loginIds.push(bot.self_id)
-                }
-              }
-            }
-
-            // 将koishi沙盒排在第一个
-            loginIds.sort((a, b) => {
-              if (a === "koishi") return -1
-              if (b === "koishi") return 1
-              return 0
-            })
-
-            Bot.makeLog(
-              "mark",
-              `Satori WebSocket 已连接 ${loginIds.length} 个登录：${loginIds.join("、")}`,
-              "Satori",
-            )
+          if (this.readyWs !== ws && Array.isArray(message.body?.logins)) {
+            this.readyWs = ws
+            for (const login of message.body.logins) this.ensureBot(login, ws)
           }
           break
 
@@ -733,11 +629,14 @@ Bot.adapter.push(
 
     startHeartbeat(ws = this.ws) {
       this.stopHeartbeat()
+      this.awaitingPong = false
       this.heartbeatTimer = setInterval(() => {
         if (this.ws === ws && ws?.readyState === WebSocket.OPEN) {
+          if (this.awaitingPong) return Bot.connections.terminate(ws, this)
+          this.awaitingPong = true
           ws.send(JSON.stringify({ op: 1 })) // PING
         }
-      }, this.heartbeatInterval)
+      }, this.heartbeatInterval).unref()
     }
 
     stopHeartbeat() {

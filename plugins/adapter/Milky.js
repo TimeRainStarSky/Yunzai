@@ -4,6 +4,8 @@ import fetch from "node-fetch"
 import { WebSocket } from "ws"
 import fs from "node:fs"
 import YAML from "yaml"
+import { accountKey, cleanEvent } from "../../lib/security/identity.js"
+import { headerValue, sameSecret } from "../../lib/security/server.js"
 
 Bot.adapter.push(
   new (class MilkyAdapter {
@@ -39,13 +41,11 @@ Bot.adapter.push(
       const apiBaseUrl = `${baseUrl}/api`
 
       if (connection === "ws") {
-        const wsUrl = cleanHost.includes(":")
-          ? `${wsProtocol}://${cleanHost}${prefix}/event${cfg.milky.access_token ? `?access_token=${cfg.milky.access_token}` : ""}`
-          : `${wsProtocol}://${cleanHost}:${port}${prefix}/event${cfg.milky.access_token ? `?access_token=${cfg.milky.access_token}` : ""}`
+        const wsUrl = new URL(`${wsProtocol}${baseUrl.slice(protocol.length)}/event`)
+        if (cfg.milky.access_token) wsUrl.searchParams.set("access_token", cfg.milky.access_token)
         setTimeout(() => this.connectWs(apiBaseUrl, wsUrl), 12000)
       } else if (connection === "webhook") {
         this.setupWebhook(apiBaseUrl)
-        setTimeout(() => this.onConnect(null, apiBaseUrl), 12000)
       }
     }
 
@@ -54,41 +54,30 @@ Bot.adapter.push(
       const reconnectInterval = (cfg.milky.ws?.reconnect_interval || 10) * 1000
 
       const connect = () => {
-        const ws = new WebSocket(wsUrl)
-        let heartbeat = null
+        const ws = new WebSocket(wsUrl, { handshakeTimeout: 15000 })
 
-        ws.on("open", () => {
-          Bot.makeLog("debug", `WebSocket 已连接: ${wsUrl}`, "Milky")
-          this.onConnect(ws, apiBaseUrl)
-
-          heartbeat = setInterval(() => {
-            if (ws.readyState === WebSocket.OPEN) {
-              try {
-                ws.ping()
-              } catch (err) {
-                Bot.makeLog("error", `WebSocket 心跳失败: ${err.message}`, "Milky")
-              }
-            }
-          }, heartbeatInterval)
-        })
-
-        ws.on("message", data => {
-          try {
-            const payload = JSON.parse(data)
-            this.handleEvent(payload, ws, apiBaseUrl)
-          } catch (err) {
-            Bot.makeLog("error", `WebSocket 消息解析失败: ${err.message}`, "Milky")
+        ws.once("open", () => {
+          if (
+            Bot.connections.open(ws, this, {
+              single: true,
+              heartbeat: heartbeatInterval,
+              message: raw => this.handleEvent(JSON.parse(raw), ws),
+            })
+          ) {
+            Bot.makeLog("debug", "Milky WebSocket 已连接", "Milky")
+            this.onConnect(ws, apiBaseUrl)
           }
         })
 
-        ws.on("close", () => {
-          if (heartbeat) clearInterval(heartbeat)
+        ws.once("close", () => {
+          Bot.cleanupBotConnection(ws)
           Bot.makeLog("warn", `WebSocket 已断开，${reconnectInterval / 1000}秒后重连...`, "Milky")
-          setTimeout(connect, reconnectInterval)
+          setTimeout(connect, reconnectInterval).unref()
         })
 
-        ws.on("error", err => {
-          Bot.makeLog("error", `WebSocket 错误: ${err.message}`, "Milky")
+        ws.on("error", () => {
+          Bot.makeLog("error", "WebSocket 连接失败", "Milky")
+          Bot.connections.terminate(ws, this)
         })
       }
 
@@ -97,13 +86,47 @@ Bot.adapter.push(
 
     setupWebhook(apiBaseUrl) {
       const path = cfg.milky.webhook?.path || "/milky"
+      const token = cfg.milky.webhook?.token
+      if (typeof token !== "string" || token.length < 32 || /[^\x21-\x7e]/.test(token)) {
+        Bot.makeLog(
+          "error",
+          "Milky Webhook 须设置独立的 milky.webhook.token（至少 32 个可见 ASCII 字符）",
+          this.name,
+        )
+        return
+      }
+
+      let connection
+      const refresh = async () => {
+        const bot = connection && Bot.connections.singleBot(connection, this)
+        if (bot) {
+          const login = await bot.sendApi("get_login_info")
+          if (
+            login.retcode !== 0 ||
+            accountKey(login.data?.uin ?? login.data?.user_id) !== accountKey(bot.self_id)
+          )
+            Bot.connections.terminate(connection, this)
+        } else {
+          connection = {}
+          Bot.connections.open(connection, this, { single: true })
+          await this.onConnect(connection, apiBaseUrl)
+        }
+        setTimeout(refresh, 60000).unref()
+      }
+      refresh()
 
       Bot.express.post(path, (req, res) => {
+        const credential = headerValue(req, "x-milky-webhook-token")
+        const authenticated =
+          credential === undefined
+            ? sameSecret(headerValue(req, "authorization"), `Bearer ${token}`)
+            : sameSecret(credential, token)
+        if (!authenticated) return res.sendStatus(401)
+        if (!Bot.connections.singleBot(connection, this)) return res.sendStatus(503)
         try {
-          this.handleEvent(req.body, null, apiBaseUrl)
-          res.sendStatus(200)
-        } catch (err) {
-          Bot.makeLog("error", `Webhook 处理失败: ${err.message}`, "Milky")
+          res.sendStatus(this.handleEvent(req.body, connection) ? 200 : 400)
+        } catch {
+          Bot.makeLog("warn", "忽略无效 Webhook 事件", "Milky")
           res.sendStatus(500)
         }
       })
@@ -112,41 +135,23 @@ Bot.adapter.push(
     }
 
     async onConnect(ws, apiBaseUrl) {
-      Bot.makeLog("debug", "正在初始化 Bot 信息...", "Milky")
+      const signal = Bot.connections.signal(ws, this)
+      if (!signal) return
+      const token = cfg.milky.access_token
+      const invoke = (action, params) => this.callApi(apiBaseUrl, token, action, params, signal)
 
       try {
-        const loginInfo = await this.callApi(apiBaseUrl, cfg.milky.access_token, "get_login_info")
-        if (loginInfo.retcode !== 0 || !loginInfo.data) {
-          Bot.makeLog(
-            "error",
-            `获取登录信息失败: ${loginInfo.error || loginInfo.wording || "unknown error"}`,
-            "Milky",
-          )
-          return
-        }
-
-        const self_id = String(loginInfo.data.uin || loginInfo.data.user_id)
-        const exists = Boolean(Bot[self_id])
-
-        if (exists) {
-          Bot[self_id].ws = ws
-          Bot[self_id].sendApi = (action, params) =>
-            this.callApi(apiBaseUrl, cfg.milky.access_token, action, params)
-          Bot[self_id].info = loginInfo.data
-          Bot[self_id].nickname = loginInfo.data.nickname
-          if (!Bot[self_id].stat) {
-            Bot[self_id].stat = { start_time: Date.now() / 1000 }
-          }
-        } else {
-          Bot[self_id] = {
+        const loginInfo = await invoke("get_login_info")
+        if (signal.aborted) return
+        if (loginInfo.retcode !== 0 || !loginInfo.data) throw new Error("获取登录信息失败")
+        const self_id = accountKey(loginInfo.data.uin ?? loginInfo.data.user_id)
+        const registration = Bot.connections.reserve(ws, this, self_id, () => {
+          const bot = {
             adapter: this,
             ws,
-            sendApi: (action, params) =>
-              this.callApi(apiBaseUrl, cfg.milky.access_token, action, params),
+            sendApi: invoke,
             info: loginInfo.data,
-            get uin() {
-              return this.info?.uin || this.info?.user_id
-            },
+            uin: self_id,
             nickname: loginInfo.data.nickname,
             version: {
               id: "Milky",
@@ -161,35 +166,26 @@ Bot.adapter.push(
             gml: new Map(),
           }
 
-          Object.defineProperty(Bot[self_id], "uin", {
-            value: self_id,
-            writable: true,
-            enumerable: true,
-            configurable: true,
-          })
-
-          if (!Bot.uin.includes(self_id)) Bot.uin.push(self_id)
+          this.attachBotMethods(bot, self_id)
+          return bot
+        })
+        if (!registration?.fresh) return
+        const { bot } = registration
+        if (!Bot.connections.ready(ws, this, bot)) return
+        Bot.connections.dispatch(ws, this, `connect.${self_id}`, { self_id })
+        bot.getFriendMap().catch(() => {})
+        bot.getGroupMap().catch(() => {})
+        this.syncImplInfo(bot).catch(() => {})
+      } catch {
+        if (!signal.aborted) {
+          Bot.makeLog("error", "Milky Bot 初始化失败", "Milky")
+          Bot.connections.terminate(ws, this)
         }
-
-        this.attachBotMethods(self_id, apiBaseUrl, cfg.milky.access_token)
-
-        if (!exists) {
-          Bot[self_id].getFriendMap()
-          Bot[self_id].getGroupMap()
-        }
-
-        this.syncImplInfo(self_id, exists ? "reconnect" : "connect")
-        Bot.em(`connect.${self_id}`, { self_id, bot: Bot[self_id] })
-      } catch (err) {
-        Bot.makeLog("error", `v${this.version} 初始化失败: ${err.stack || err.message}`, "Milky")
       }
     }
 
-    attachBotMethods(self_id, apiBaseUrl, token) {
-      const bot = Bot[self_id]
+    attachBotMethods(bot, self_id) {
       const ctx = extra => ({ self_id, bot, ...extra })
-
-      bot.sendApi = (action, params) => this.callApi(apiBaseUrl, token, action, params)
 
       Object.assign(bot, {
         send_private_msg: (user_id, msg) => this.sendPrivateMsg(ctx({ user_id }), msg),
@@ -217,7 +213,7 @@ Bot.adapter.push(
         get_group_member_info: (group_id, user_id) =>
           this.getMemberInfo(ctx({ group_id, user_id })),
 
-        get_impl_info: () => this.callApi(apiBaseUrl, token, "get_impl_info"),
+        get_impl_info: () => bot.sendApi("get_impl_info"),
         get_user_profile: user_id => this.getProfile(ctx({ user_id })),
         set_bio: new_bio => this.setBio(ctx({}), new_bio),
 
@@ -317,72 +313,39 @@ Bot.adapter.push(
       }
     }
 
-    async syncImplInfo(self_id, type = "connect") {
-      try {
-        const impl = await Bot[self_id].get_impl_info()
-        if (impl.retcode === 0 && impl.data) {
-          const name = impl.data.impl_name || "Milky"
-          const version = impl.data.impl_version || this.version
-          Bot[self_id].version = {
-            id: name,
-            name: "Milky",
-            version: `${name} v${version}`,
-          }
-          delete Bot[self_id].apk
-
-          if (type === "connect") {
-            Bot.makeLog(
-              "mark",
-              `MilkyAdapter v${this.version} [${name} v${version}] ${Bot[self_id].nickname}(${self_id}) 已连接`,
-              self_id,
-            )
-          } else {
-            Bot.makeLog(
-              "mark",
-              `MilkyAdapter v${this.version} [${name} v${version}] ${Bot[self_id].nickname}(${self_id}) 已重连`,
-              self_id,
-            )
-          }
-          return
-        }
-      } catch {}
-
-      if (type === "connect") {
-        Bot.makeLog(
-          "mark",
-          `MilkyAdapter v${this.version} ${Bot[self_id].nickname}(${self_id}) 已连接`,
-          self_id,
-        )
-      } else {
-        Bot.makeLog(
-          "mark",
-          `MilkyAdapter v${this.version} ${Bot[self_id].nickname}(${self_id}) 已重连`,
-          self_id,
-        )
+    async syncImplInfo(bot) {
+      const impl = await bot.get_impl_info()
+      if (!Bot.connections.current(bot)) return
+      if (impl.retcode === 0 && impl.data) {
+        const name = impl.data.impl_name || "Milky"
+        const version = impl.data.impl_version || this.version
+        bot.version = { id: name, name: "Milky", version: `${name} v${version}` }
       }
+      Bot.makeLog("mark", "Milky Bot 已连接", bot.self_id)
     }
 
-    async callApi(apiBaseUrl, token, action, params = {}) {
+    async callApi(apiBaseUrl, token, action, params = {}, connectionSignal) {
       const url = `${apiBaseUrl}/${action}`
       const headers = { "Content-Type": "application/json" }
       if (token) headers.Authorization = `Bearer ${token}`
 
-      const controller = new AbortController()
-      const timer = setTimeout(() => controller.abort(), this.defaultTimeout)
+      const timeout = AbortSignal.timeout(this.defaultTimeout ?? 15000)
+      const signal = connectionSignal ? AbortSignal.any([connectionSignal, timeout]) : timeout
 
       try {
         const res = await fetch(url, {
           method: "POST",
           headers,
           body: JSON.stringify(params || {}),
-          signal: controller.signal,
+          signal,
+          redirect: "error",
         })
 
         let data = null
         try {
           data = await res.json()
-        } catch (err) {
-          return this.makeApiError(action, `响应解析失败: ${err.message}`, {
+        } catch {
+          return this.makeApiError(action, "响应解析失败", {
             http_status: res.status,
           })
         }
@@ -390,7 +353,6 @@ Bot.adapter.push(
         if (!res.ok) {
           return this.makeApiError(action, `HTTP ${res.status}`, {
             http_status: res.status,
-            data,
           })
         }
 
@@ -411,13 +373,11 @@ Bot.adapter.push(
         }
 
         return data
-      } catch (err) {
-        if (err.name === "AbortError") {
-          return this.makeApiError(action, `请求超时(${this.defaultTimeout}ms)`)
-        }
-        return this.makeApiError(action, err.message)
-      } finally {
-        clearTimeout(timer)
+      } catch {
+        return this.makeApiError(
+          action,
+          signal.aborted ? "请求超时或连接已断开" : "Milky API 请求失败",
+        )
       }
     }
 
@@ -449,31 +409,25 @@ Bot.adapter.push(
       return ret
     }
 
-    handleEvent(data, ws, apiBaseUrl) {
-      if (!data?.event_type) {
-        Bot.makeLog("debug", `收到未知数据: ${JSON.stringify(data)}`, "Milky")
-        return
-      }
-
-      Bot.makeLog("debug", `收到事件: ${data.event_type}`, "Milky")
-
+    handleEvent(data, ws) {
+      if (!data?.event_type || typeof data.data !== "object" || !data.data) return false
+      const bot = Bot.connections.singleBot(ws, this)
+      if (
+        !bot ||
+        (data.self_id !== undefined && accountKey(data.self_id) !== accountKey(bot.self_id))
+      )
+        return false
       const event = {
-        ...(data.data || {}),
+        ...cleanEvent(data.data),
         event_type: data.event_type,
         raw: data,
-      }
-
-      event.self_id = String(data.self_id || Bot.uin[0])
-      event.bot = Bot[event.self_id]
-
-      if (!event.bot) {
-        Bot.makeLog("warn", `收到事件但 Bot 尚未初始化: ${event.self_id}`, "Milky")
-        return
+        self_id: bot.self_id,
+        bot,
       }
 
       switch (data.event_type) {
         case "message_receive":
-          this.makeMessage(event)
+          this.makeMessage(event, ws)
           break
 
         case "message_recall":
@@ -488,22 +442,28 @@ Bot.adapter.push(
         case "group_whole_mute":
         case "group_essence_message_change":
         case "friend_file_upload":
-          this.makeNotice(event)
+          this.makeNotice(event, ws)
           break
 
         case "friend_request":
         case "group_join_request":
         case "group_invited_join_request":
         case "group_invitation":
-          this.makeRequest(event)
+          this.makeRequest(event, ws)
           break
+        case "bot_offline":
+          Bot.connections.terminate(ws, this)
+          break
+        default:
+          return false
       }
+      return true
     }
 
-    makeMessage(data) {
+    makeMessage(data, ws) {
       data.post_type = "message"
       data.message_type = data.message_scene === "group" ? "group" : "private"
-      data.user_id = String(data.sender_id)
+      data.user_id = accountKey(data.sender_id)
       if (data.message_type === "group") data.group_id = String(data.peer_id)
       data.message_id = String(data.message_seq)
 
@@ -520,7 +480,7 @@ Bot.adapter.push(
       let user_name = data.bot.fl.get(data.user_id)?.nickname
 
       data.sender = {
-        user_id: Number(data.user_id),
+        user_id: data.user_id,
         nickname: user_name || "",
         sub_type: data.message_type,
       }
@@ -530,7 +490,7 @@ Bot.adapter.push(
         if (member) {
           Object.assign(data.sender, {
             ...member,
-            user_id: Number(member.user_id),
+            user_id: data.user_id,
           })
           user_name = member.card || member.nickname || user_name
         }
@@ -549,18 +509,18 @@ Bot.adapter.push(
         Bot.makeLog("info", `好友消息：[${user_name || data.user_id}] ${logMsg}`, logUin)
       }
 
-      Bot.em(`${data.post_type}.${data.message_type}.normal`, data)
+      Bot.connections.dispatch(ws, this, `${data.post_type}.${data.message_type}.normal`, data)
     }
 
-    makeNotice(data) {
+    makeNotice(data, ws) {
       data.post_type = "notice"
 
       switch (data.event_type) {
         case "message_recall":
           data.notice_type = data.message_scene === "group" ? "group_recall" : "friend_recall"
           data.group_id = data.message_scene === "group" ? String(data.peer_id) : undefined
-          data.operator_id = String(data.operator_id)
-          data.user_id = String(data.sender_id)
+          data.operator_id = accountKey(data.operator_id)
+          data.user_id = accountKey(data.sender_id)
           data.message_id = String(data.message_seq)
           if (data.message_scene === "group") {
             Bot.makeLog(
@@ -582,7 +542,7 @@ Bot.adapter.push(
         case "friend_nudge":
           data.notice_type = "notify"
           data.sub_type = "poke"
-          data.user_id = String(data.user_id)
+          data.user_id = accountKey(data.user_id)
           data.operator_id = data.is_self_send ? data.self_id : data.user_id
           data.target_id = data.is_self_receive ? data.self_id : data.user_id
           Bot.makeLog(
@@ -596,7 +556,7 @@ Bot.adapter.push(
           data.notice_type = "notify"
           data.sub_type = "poke"
           data.group_id = String(data.group_id)
-          data.operator_id = String(data.sender_id)
+          data.operator_id = accountKey(data.sender_id)
           data.target_id = String(data.receiver_id)
           data.user_id = data.operator_id
           Bot.makeLog(
@@ -610,7 +570,7 @@ Bot.adapter.push(
           data.notice_type = "group_admin"
           data.sub_type = data.is_set ? "set" : "unset"
           data.group_id = String(data.group_id)
-          data.user_id = String(data.user_id)
+          data.user_id = accountKey(data.user_id)
           Bot.makeLog(
             "info",
             `群管理员变更：${data.user_id} ${data.sub_type}`,
@@ -623,8 +583,8 @@ Bot.adapter.push(
           data.notice_type = "group_increase"
           data.sub_type = data.invitor_id ? "invite" : "approve"
           data.group_id = String(data.group_id)
-          data.user_id = String(data.user_id)
-          data.operator_id = String(data.operator_id || data.invitor_id)
+          data.user_id = accountKey(data.user_id)
+          data.operator_id = accountKey(data.operator_id ?? data.invitor_id)
           Bot.makeLog(
             "info",
             `群成员增加：${data.operator_id} => ${data.user_id} ${data.sub_type}`,
@@ -641,8 +601,8 @@ Bot.adapter.push(
               : "kick"
             : "leave"
           data.group_id = String(data.group_id)
-          data.user_id = String(data.user_id)
-          data.operator_id = String(data.operator_id || data.user_id)
+          data.user_id = accountKey(data.user_id)
+          data.operator_id = accountKey(data.operator_id ?? data.user_id)
           Bot.makeLog(
             "info",
             `群成员减少：${data.operator_id} => ${data.user_id} ${data.sub_type}`,
@@ -655,8 +615,8 @@ Bot.adapter.push(
           data.notice_type = "group_ban"
           data.sub_type = data.duration > 0 ? "ban" : "lift_ban"
           data.group_id = String(data.group_id)
-          data.user_id = String(data.user_id)
-          data.operator_id = String(data.operator_id)
+          data.user_id = accountKey(data.user_id)
+          data.operator_id = accountKey(data.operator_id)
           data.duration = data.duration || 0
           Bot.makeLog(
             "info",
@@ -671,7 +631,7 @@ Bot.adapter.push(
           data.sub_type = data.is_mute ? "ban" : "lift_ban"
           data.group_id = String(data.group_id)
           data.user_id = "0"
-          data.operator_id = String(data.operator_id)
+          data.operator_id = accountKey(data.operator_id)
           Bot.makeLog(
             "info",
             `全员禁言：${data.operator_id} ${data.sub_type}`,
@@ -683,7 +643,7 @@ Bot.adapter.push(
         case "group_message_reaction":
           data.notice_type = "group_msg_emoji_like"
           data.group_id = String(data.group_id)
-          data.user_id = String(data.user_id)
+          data.user_id = accountKey(data.user_id)
           data.message_id = String(data.message_seq)
           data.likes = [{ emoji_id: String(data.face_id), count: data.is_add ? 1 : 0 }]
           Bot.makeLog(
@@ -697,7 +657,7 @@ Bot.adapter.push(
         case "group_name_change":
           data.notice_type = "group_card"
           data.group_id = String(data.group_id)
-          data.user_id = String(data.operator_id)
+          data.user_id = accountKey(data.operator_id)
           Bot.makeLog(
             "info",
             `群名变更：${data.old_name} => ${data.new_name}`,
@@ -710,7 +670,7 @@ Bot.adapter.push(
           data.notice_type = "group_essence"
           data.sub_type = data.is_set ? "add" : "delete"
           data.group_id = String(data.group_id)
-          data.operator_id = String(data.operator_id)
+          data.operator_id = accountKey(data.operator_id)
           data.message_id = String(data.message_seq)
           Bot.makeLog(
             "info",
@@ -722,7 +682,7 @@ Bot.adapter.push(
 
         case "friend_file_upload":
           data.notice_type = "offline_file"
-          data.user_id = String(data.user_id)
+          data.user_id = accountKey(data.user_id)
           data.file = {
             name: data.file_name,
             size: data.file_size,
@@ -748,16 +708,21 @@ Bot.adapter.push(
         if (notice) data.sub_type = notice
       }
 
-      Bot.em(`${data.post_type}.${data.notice_type}.${data.sub_type || ""}`, data)
+      Bot.connections.dispatch(
+        ws,
+        this,
+        `${data.post_type}.${data.notice_type}.${data.sub_type || ""}`,
+        data,
+      )
     }
 
-    makeRequest(data) {
+    makeRequest(data, ws) {
       data.post_type = "request"
 
       if (data.event_type === "friend_request") {
         data.request_type = "friend"
         data.sub_type = "add"
-        data.user_id = String(data.initiator_id)
+        data.user_id = accountKey(data.initiator_id)
         data.comment = data.comment
         data.flag = data.initiator_uid
         Bot.makeLog(
@@ -774,7 +739,7 @@ Bot.adapter.push(
         data.request_type = "group"
         data.sub_type = "invite"
         data.group_id = String(data.group_id)
-        data.user_id = String(data.initiator_id)
+        data.user_id = accountKey(data.initiator_id)
         data.flag = String(data.invitation_seq)
         Bot.makeLog(
           "info",
@@ -790,7 +755,7 @@ Bot.adapter.push(
         data.request_type = "group"
         data.sub_type = data.event_type === "group_join_request" ? "add" : "invite"
         data.group_id = String(data.group_id)
-        data.user_id = String(data.initiator_id)
+        data.user_id = accountKey(data.initiator_id)
         data.comment = data.comment
         data.flag = String(data.notification_seq)
         Bot.makeLog(
@@ -813,7 +778,12 @@ Bot.adapter.push(
               )
       }
 
-      Bot.em(`${data.post_type}.${data.request_type}.${data.sub_type}`, data)
+      Bot.connections.dispatch(
+        ws,
+        this,
+        `${data.post_type}.${data.request_type}.${data.sub_type}`,
+        data,
+      )
     }
 
     parseMsg(message) {

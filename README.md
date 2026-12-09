@@ -143,6 +143,8 @@ bash <(curl -L https://raw.gitcode.com/TimeRainStarSky/Yunzai/raw/main/lib/tools
 
 ## 使用教程
 
+升级或对外部署前，请阅读[安全部署与迁移](docs/security.md)。未配置服务端鉴权时，仅接受本机直连回环；局域网、跨容器和反向代理需要显式配置鉴权。
+
 1. 推荐安装插件(可选)
 
 ```
@@ -257,7 +259,7 @@ ws://localhost:2536/GSUIDCore
 
 </details>
 
-3. 设置主人：发送 `#设置主人`，日志获取验证码并发送
+3. 设置主人：按[主人配置说明](docs/security.md#主人与本地控制台)编辑配置，或发送 `#设置主人` 后由本机控制台查看验证码。
 
 ## 开发文档
 

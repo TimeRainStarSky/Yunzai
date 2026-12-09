@@ -1,9 +1,11 @@
+import { randomInt } from "node:crypto"
+import { accountKey } from "../../lib/security/identity.js"
+
 Bot.adapter.push(
   new (class OPQBotAdapter {
     id = "QQ"
     name = "OPQBot"
     path = this.name
-    echo = new Map()
     timeout = 60000
     CommandId = {
       FriendImage: 1,
@@ -12,28 +14,16 @@ Bot.adapter.push(
       GroupVoice: 29,
     }
 
-    sendApi(id, CgiCmd, CgiRequest) {
-      const ReqId = Math.round(Math.random() * 10 ** 16)
+    sendApi(id, CgiCmd, CgiRequest, bot = Bot.bots[id]) {
+      if (!bot || bot.adapter !== this) return Promise.reject(new Error("Bot 连接不可用"))
+      const ReqId = randomInt(2 ** 47)
       const request = { BotUin: String(id), CgiCmd, CgiRequest, ReqId }
-      const ws = Bot[id].ws
-      ws.sendMsg(request)
-      const cache = Promise.withResolvers()
-      this.echo.set(ReqId, cache)
-      const timeout = setTimeout(() => {
-        cache.reject(Bot.makeError("请求超时", request, { timeout: this.timeout }))
-        Bot.makeLog("error", ["请求超时", request], id)
-        ws.terminate()
-      }, this.timeout)
-
-      return cache.promise
+      return Bot.connections
+        .request(bot.ws, this, bot, String(ReqId), request, this.timeout)
         .then(data => {
           if (data.CgiBaseResponse?.Ret !== 0)
             throw Bot.makeError(data.CgiBaseResponse?.ErrMsg, request, { error: data })
           return data
-        })
-        .finally(() => {
-          clearTimeout(timeout)
-          this.echo.delete(ReqId)
         })
     }
 
@@ -41,7 +31,7 @@ Bot.adapter.push(
       return Bot.String(msg).replace(/base64:\/\/.*?"/g, 'base64://..."')
     }
 
-    async uploadFile(id, type, file) {
+    async uploadFile(id, type, file, bot = Bot.bots[id]) {
       const opts = { CommandId: this.CommandId[type] }
 
       file = await Bot.Buffer(file, {
@@ -52,7 +42,7 @@ Bot.adapter.push(
       else if (file.match(/^https?:\/\//)) opts.FileUrl = file
       else opts.FilePath = file
 
-      return (await this.sendApi(id, "PicUp.DataUp", opts)).ResponseData
+      return (await this.sendApi(id, "PicUp.DataUp", opts, bot)).ResponseData
     }
 
     async sendMsg(send, upload, msg) {
@@ -108,12 +98,12 @@ Bot.adapter.push(
       )
       return this.sendMsg(
         msg =>
-          this.sendApi(data.self_id, "MessageSvc.PbSendMsg", {
+          data.bot.sendApi("MessageSvc.PbSendMsg", {
             ToUin: data.user_id,
             ToType: 1,
             ...msg,
           }),
-        (type, file) => this.uploadFile(data.self_id, `Friend${type}`, file),
+        (type, file) => this.uploadFile(data.self_id, `Friend${type}`, file, data.bot),
         msg,
       )
     }
@@ -127,13 +117,13 @@ Bot.adapter.push(
       )
       return this.sendMsg(
         msg =>
-          this.sendApi(data.self_id, "MessageSvc.PbSendMsg", {
+          data.bot.sendApi("MessageSvc.PbSendMsg", {
             ToUin: data.user_id,
             GroupCode: data.group_id,
             ToType: 3,
             ...msg,
           }),
-        (type, file) => this.uploadFile(data.self_id, `Friend${type}`, file),
+        (type, file) => this.uploadFile(data.self_id, `Friend${type}`, file, data.bot),
         msg,
       )
     }
@@ -155,22 +145,22 @@ Bot.adapter.push(
 
       return this.sendMsg(
         msg =>
-          this.sendApi(data.self_id, "MessageSvc.PbSendMsg", {
+          data.bot.sendApi("MessageSvc.PbSendMsg", {
             ToUin: data.group_id,
             ToType: 2,
             ReplyTo,
             ...msg,
           }),
-        (type, file) => this.uploadFile(data.self_id, `Group${type}`, file),
+        (type, file) => this.uploadFile(data.self_id, `Group${type}`, file, data.bot),
         msg,
       )
     }
 
-    pickFriend(id, user_id) {
+    pickFriend(id, user_id, bot = Bot.bots[id]) {
       const i = {
-        ...Bot[id].fl.get(user_id),
+        ...bot.fl.get(user_id),
         self_id: id,
-        bot: Bot[id],
+        bot,
         user_id: user_id,
       }
       return {
@@ -182,43 +172,43 @@ Bot.adapter.push(
       }
     }
 
-    pickMember(id, group_id, user_id) {
+    pickMember(id, group_id, user_id, bot = Bot.bots[id]) {
       const i = {
-        ...Bot[id].fl.get(user_id),
+        ...bot.fl.get(user_id),
         self_id: id,
-        bot: Bot[id],
+        bot,
         user_id: user_id,
         group_id: group_id,
       }
       return {
-        ...this.pickFriend(id, user_id),
+        ...this.pickFriend(id, user_id, bot),
         ...i,
         sendMsg: this.sendMemberMsg.bind(this, i),
       }
     }
 
-    pickGroup(id, group_id) {
+    pickGroup(id, group_id, bot = Bot.bots[id]) {
       const i = {
-        ...Bot[id].gl.get(group_id),
+        ...bot.gl.get(group_id),
         self_id: id,
-        bot: Bot[id],
+        bot,
         group_id: group_id,
       }
       return {
         ...i,
         sendMsg: this.sendGroupMsg.bind(this, i),
-        pickMember: this.pickMember.bind(this, id, group_id),
+        pickMember: user_id => this.pickMember(id, group_id, user_id, bot),
         getAvatarUrl() {
           return `https://p.qlogo.cn/gh/${group_id}/${group_id}/0`
         },
       }
     }
 
-    makeMessage(id, event) {
+    makeMessage(bot, event) {
       const data = {
         event,
-        bot: Bot[id],
-        self_id: id,
+        bot,
+        self_id: bot.self_id,
         post_type: "message",
         message_id: event.MsgHead.MsgUid,
         seq: event.MsgHead.MsgSeq,
@@ -263,12 +253,12 @@ Bot.adapter.push(
       return data
     }
 
-    makeFriendMessage(id, data) {
+    makeFriendMessage(bot, data) {
       if (!data.MsgBody) return
-      data = this.makeMessage(id, data)
+      data = this.makeMessage(bot, data)
       data.message_type = "private"
 
-      if (!Bot[id].fl.has(data.user_id)) Bot[id].fl.set(data.user_id, data.sender)
+      if (!bot.fl.has(data.user_id)) bot.fl.set(data.user_id, data.sender)
 
       Bot.makeLog(
         "info",
@@ -276,23 +266,23 @@ Bot.adapter.push(
         `${data.self_id} <= ${data.user_id}`,
         true,
       )
-      Bot.em(`${data.post_type}.${data.message_type}`, data)
+      Bot.connections.dispatch(bot.ws, this, `${data.post_type}.${data.message_type}`, data)
     }
 
-    makeGroupMessage(id, data) {
+    makeGroupMessage(bot, data) {
       if (!data.MsgBody) return
-      data = this.makeMessage(id, data)
+      data = this.makeMessage(bot, data)
       data.message_type = "group"
       data.sender.card = data.event.MsgHead.GroupInfo.GroupCard
       data.group_id = data.event.MsgHead.GroupInfo.GroupCode
       data.group_name = data.event.MsgHead.GroupInfo.GroupName
 
-      if (!Bot[id].gl.has(data.group_id))
-        Bot[id].gl.set(data.group_id, { group_id: data.group_id, group_name: data.group_name })
-      let gml = Bot[id].gml.get(data.group_id)
+      if (!bot.gl.has(data.group_id))
+        bot.gl.set(data.group_id, { group_id: data.group_id, group_name: data.group_name })
+      let gml = bot.gml.get(data.group_id)
       if (!gml) {
         gml = new Map()
-        Bot[id].gml.set(data.group_id, gml)
+        bot.gml.set(data.group_id, gml)
       }
       if (!gml.has(data.user_id)) gml.set(data.user_id, data.sender)
 
@@ -302,24 +292,24 @@ Bot.adapter.push(
         `${data.self_id} <= ${data.group_id}, ${data.user_id}`,
         true,
       )
-      Bot.em(`${data.post_type}.${data.message_type}`, data)
+      Bot.connections.dispatch(bot.ws, this, `${data.post_type}.${data.message_type}`, data)
     }
 
-    makeEvent(id, data) {
+    makeEvent(bot, data) {
       switch (data.EventName) {
         case "ON_EVENT_FRIEND_NEW_MSG":
-          this.makeFriendMessage(id, data.EventData)
+          this.makeFriendMessage(bot, data.EventData)
           break
         case "ON_EVENT_GROUP_NEW_MSG":
-          this.makeGroupMessage(id, data.EventData)
+          this.makeGroupMessage(bot, data.EventData)
           break
         default:
-          Bot.makeLog("warn", `未知事件：${logger.magenta(data.raw)}`, id)
+          break
       }
     }
 
     makeBot(id, ws) {
-      Bot[id] = {
+      const registration = Bot.connections.reserve(ws, this, id, () => ({
         adapter: this,
         ws,
 
@@ -339,7 +329,8 @@ Bot.adapter.push(
         },
         stat: { start_time: Date.now() / 1000 },
 
-        pickFriend: this.pickFriend.bind(this, id),
+        sendApi: (command, request) => this.sendApi(id, command, request, registration.bot),
+        pickFriend: user_id => this.pickFriend(id, user_id, registration.bot),
         get pickUser() {
           return this.pickFriend
         },
@@ -348,46 +339,54 @@ Bot.adapter.push(
         },
         fl: new Map(),
 
-        pickMember: this.pickMember.bind(this, id),
-        pickGroup: this.pickGroup.bind(this, id),
+        pickMember: (group_id, user_id) => this.pickMember(id, group_id, user_id, registration.bot),
+        pickGroup: group_id => this.pickGroup(id, group_id, registration.bot),
         getGroupMap() {
           return this.gl
         },
         gl: new Map(),
         gml: new Map(),
-      }
+      }))
+      if (!registration?.fresh || !Bot.connections.ready(ws, this, registration.bot)) return
 
       Bot.makeLog("mark", `${this.name}(${this.id}) ${this.version} 已连接`, id)
-      Bot.em(`connect.${id}`, { self_id: id })
+      Bot.connections.dispatch(ws, this, `connect.${id}`, { self_id: id })
+      return registration.bot
     }
 
-    message(data, ws) {
-      try {
-        data = {
-          ...JSON.parse(data),
-          raw: Bot.String(data),
-        }
-      } catch (err) {
-        return Bot.makeLog("error", ["解码数据失败", data, err])
+    message(raw, ws) {
+      const data = JSON.parse(raw)
+      if (!data || typeof data !== "object") return
+      if (data.CurrentPacket) {
+        const id = data.CurrentQQ
+        const packet = data.CurrentPacket
+        if (
+          typeof packet.EventName !== "string" ||
+          !packet.EventName.startsWith("ON_EVENT_") ||
+          !packet.EventData ||
+          typeof packet.EventData !== "object"
+        )
+          return
+        const bot = Bot.connections.get(ws, this, id) || this.makeBot(id, ws)
+        if (bot) return this.makeEvent(bot, packet)
+      } else if (data.CgiBaseResponse && accountKey(data.ReqId)) {
+        return Bot.connections.resolve(
+          ws,
+          this,
+          accountKey(data.ReqId),
+          data,
+          data.CurrentQQ ?? data.BotUin,
+        )
       }
-
-      const id = data.CurrentQQ
-      if (id && data.CurrentPacket) {
-        if (Bot[id]) Bot[id].ws = ws
-        else this.makeBot(id, ws)
-
-        return this.makeEvent(id, data.CurrentPacket)
-      } else if (data.ReqId) {
-        const cache = this.echo.get(data.ReqId)
-        if (cache) return cache.resolve(data)
-      }
-      Bot.makeLog("warn", `未知消息：${logger.magenta(data.raw)}`, id)
     }
 
     load() {
       if (!Array.isArray(Bot.wsf[this.path])) Bot.wsf[this.path] = []
-      Bot.wsf[this.path].push((ws, ...args) =>
-        ws.on("message", data => this.message(data, ws, ...args)),
+      Bot.wsf[this.path].push(ws =>
+        Bot.connections.open(ws, this, {
+          heartbeat: 30000,
+          message: data => this.message(data, ws),
+        }),
       )
     }
   })(),

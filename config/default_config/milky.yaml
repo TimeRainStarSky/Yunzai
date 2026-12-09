@@ -19,6 +19,9 @@ connection: ws
 webhook:
   # WebHook 路径
   path: /milky
+  # WebHook 独立随机凭据（至少 32 个可见 ASCII 字符），不要复用 server.auth 或 access_token
+  # 请求可用 X-Milky-Webhook-Token，或 Authorization: Bearer <token>
+  token:
 
 # WebSocket 设置 (仅当 connection 为 ws 时有效)
 ws:
