@@ -1,4 +1,4 @@
-import { botKey, cleanEvent } from "../../lib/security/identity.js"
+import { botKey } from "../../lib/security/identity.js"
 
 Bot.adapter.push(
   new (class GSUIDCoreAdapter {
@@ -191,7 +191,9 @@ Bot.adapter.push(
       }
     }
 
-    makeBot(data, ws, scope) {
+    makeBot(data, ws) {
+      const platform = botKey(data.raw.bot_id)
+      if (!platform || !data.raw.content.every(item => typeof item?.type === "string")) return
       const registration = Bot.connections.reserve(
         ws,
         this,
@@ -221,26 +223,21 @@ Bot.adapter.push(
           gl: new Map(),
           gml: new Map(),
         }),
-        scope,
+        `${this.path}/${platform}`,
       )
       if (!registration?.fresh || !Bot.connections.ready(ws, this, registration.bot)) return
       Bot.makeLog("mark", `${this.name}(${this.id}) 已连接`, data.self_id)
-      Bot.connections.dispatch(ws, this, `connect.${data.self_id}`, { self_id: data.self_id })
+      Bot.connections.dispatch(registration.bot, `connect.${data.self_id}`, {
+        self_id: data.self_id,
+      })
       return registration.bot
     }
 
     message(raw, ws) {
       raw = JSON.parse(raw)
-      const platform = botKey(raw?.bot_id)
-      if (
-        !platform ||
-        !Array.isArray(raw.content) ||
-        !raw.content.every(item => typeof item?.type === "string")
-      )
-        return
-      const scope = `${this.path}/${platform}`
+      if (!Array.isArray(raw?.content)) return
 
-      const data = cleanEvent({
+      const data = {
         raw,
         self_id: raw.bot_self_id,
         post_type: "message",
@@ -253,9 +250,9 @@ Bot.adapter.push(
         },
         message: [],
         raw_message: "",
-      })
-      data.bot = Bot.connections.get(ws, this, data.self_id, scope) || this.makeBot(data, ws, scope)
-      if (!data.bot) return
+      }
+      data.bot = Bot.connections.get(ws, this, data.self_id) || this.makeBot(data, ws)
+      if (!data.bot || data.bot.bot_id !== raw.bot_id) return
       data.self_id = data.bot.self_id
 
       data.bot.fl.set(data.user_id, {
@@ -327,7 +324,7 @@ Bot.adapter.push(
         )
       }
 
-      Bot.connections.dispatch(ws, this, `${data.post_type}.${data.message_type}`, data)
+      Bot.connections.dispatch(data.bot, `${data.post_type}.${data.message_type}`, data)
     }
 
     load() {

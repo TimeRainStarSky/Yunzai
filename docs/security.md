@@ -4,6 +4,8 @@
 
 修改 `config/config/server.yaml`，无需覆盖已有配置文件。HTTP、HTTPS、WS、WSS 以及注册到 `Bot.express` / `Bot.wsf` 的插件共用准入。启动日志显示鉴权模式，不输出密钥。未初始化或鉴权配置非法时返回 `503`；来源不符合未鉴权本地策略返回 `403`；缺少或错配凭据返回 `401`。
 
+WS/WSS 在 Upgrade 时完成服务端鉴权。协议端首次注册 Bot 时，框架检查保留 ID 和重复连接。注册完成后，普通事件直接使用这条连接已绑定的 Bot，不再读取服务端凭据、扫描并删除协议字段或重新注册。多 Bot 协议仍按账号和平台分发消息，主人指令仍按发送者判断权限。HTTP 请求（包括 Milky Webhook）各自鉴权，即便复用同一 TCP 连接也不会继承前一个请求的权限。
+
 - `auth: null`、不写 `auth`（默认）或 `auth: {}`：只接受直连回环。IPv4 `127.0.0.0/8`、IPv6 `::1` 和 IPv4-mapped 回环适用；客户端用 `localhost` 或回环 IP 作为 Host。未知地址、非回环、带常见代理头的请求以及浏览器跨源访问不受信任。局域网、私网、链路本地和 Docker Bridge 均不是可信来源。
 - `auth` 可配置一个或多个请求头。使用自己生成的高熵凭据；所有值均须是非空字符串，每个请求头都须匹配。配置无效不会回退为未鉴权。开启默认文件监听时，`server.yaml` 重读后按新配置准入，已建立的入站 WS/WSS 会断开并重新鉴权；禁用文件监听时需重启。监听地址、端口或证书仍应重启后应用。
 - `host` 可选，空值保持原有监听方式。纯本机或本机网关可绑定 `127.0.0.1`，也可按需绑定 `::1`。`node . stop` 使用带服务端凭据的本机直连 `POST /exit`，需要 HTTP 监听可从 `localhost` 访问；不要通过网关转发 `/exit`。`pnpm web` 是独立的本机调试入口，仅绑定 `127.0.0.1:8000`，也不应经公网代理发布。
@@ -55,7 +57,7 @@ master:
 
 - 已占用的 Bot 不会被新连接替换。OneBotv11、Milky 单 Bot 连接冲突时断开新连接；ComWeChat、GSUIDCore、OPQBot、Satori 多 Bot 模式只拒绝冲突账号。一个全局 `Bot[botId]` 不能同时代表两个平台上的相同字面 ID。OneBotv11 反向连接使用能双向收发的通道；若提供 `X-Self-ID`，它必须和登录一致。ComWeChat 的事件须带协议 `self.user_id`；Satori 使用 READY/登录事件注册，不再在消息或 API 缺失身份时随意选一个 Bot。
 - 正常断开、终止、心跳超时或初始化失败时，清理所属 Bot、默认选择及待完成的 API 请求；旧连接的回调不能清理新实例。Milky Webhook 是独立的逻辑连接，绑定到配置的 API `get_login_info`，按健康检查或下线事件清理。Webhook 须额外配置 `milky.webhook.token`（至少 32 个可见 ASCII 字符），经 `X-Milky-Webhook-Token` 或 `Authorization: Bearer <token>` 发送独立凭据。若两种凭据需要同一 Header 名，改用自定义服务端 Header，或由先认证回调来源的网关注入两个不同凭据。不要用仅按路径放行的代理绕过检查。
-- `Bot[botId]`、`Bot.bots`、`Bot.uin` 与 Adapter 查询保留。旧插件仍可用合法、未占用的键注册 Bot；不能通过直接写入覆盖既有 Bot 或删除框架管理的 Bot。第三方网络 Adapter 应迁移到 `Bot.connections.open/reserve/ready/get/dispatch/close`，以连接生命周期建立所有权，不从网络负载直接设置 Bot 引用或权限字段。
+- `Bot[botId]`、`Bot.bots`、`Bot.uin` 与 Adapter 查询保留。旧插件仍可用合法、未占用的键注册 Bot；不能通过直接写入覆盖既有 Bot 或删除框架管理的 Bot。第三方网络 Adapter 可在建连时调用 `open`、`reserve`、`ready`，在收包时用 `Bot.connections.get(ws, adapter, id)` 选择本连接拥有的 Bot，再用 `Bot.connections.dispatch(bot, name, event)` 分发。异步处理应保留这个 Bot 实例；断开或重连后，旧实例不能向新 Bot 分发事件。
 
 验证本地补丁：`pnpm test:security`。测试用临时配置、回环模拟端和无害的管理处理器，不接触真实 QQ 或生产系统。
 

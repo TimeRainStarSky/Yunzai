@@ -379,6 +379,86 @@ test("OneBotv11 真 WS、认证后双向消息及主人断言", { timeout: 8000 
   assert.equal(events[0].isMaster, false)
 })
 
+test("已认证 WebSocket 连发 128 条普通消息仅鉴权和注册一次", { timeout: 8000 }, async context => {
+  const bot = newBot("OneBotv11")
+  const headers = { Authorization: `Bearer ${randomBytes(24).toString("hex")}` }
+  let authReads = 0
+  let masterReads = 0
+  cfg.config["config.server"] = {
+    get auth() {
+      authReads++
+      return headers
+    },
+  }
+  cfg.config["config.other"] = {
+    get master() {
+      masterReads++
+      return ["OneBotv11/5100:71"]
+    },
+  }
+  const reservations = context.mock.method(bot.connections, "reserve")
+  await bot.adapter[0].load()
+  const address = await listen(bot.server)
+  context.after(async () => {
+    bot.closeServerConnections()
+    await stopServer(bot.server)
+  })
+
+  const events = observe()
+  let loginChecks = 0
+  const ws = await upgrade(`ws://${address}/OneBotv11`, { headers })
+  const peer = { receive: packet => ws.send(JSON.stringify(packet)) }
+  ws.on("message", raw => {
+    const request = JSON.parse(raw)
+    if (request.action === "get_login_info") loginChecks++
+    answerOne(5100, request, peer)
+  })
+  peer.receive(oneLifecycle(5100))
+  const registered = await until(() => bot.bots[5100])
+  for (let sequence = 0; sequence < 128; sequence++) {
+    peer.receive({ ...oneMessage(5100, 71), extension: { sequence } })
+  }
+  await until(() => events.length === 128)
+  for (const [sequence, event] of events.entries()) {
+    assert.equal(event.bot, registered)
+    assert.equal(event.extension.sequence, sequence)
+    assert.equal(plugins.filtPermission(event, { permission: "all" }), true)
+  }
+  assert.equal(authReads, 1)
+  assert.equal(loginChecks, 1)
+  assert.equal(reservations.mock.callCount(), 1)
+  assert.equal(masterReads, 0)
+  assert.equal(events.at(-1).isMaster, true)
+  assert.equal(masterReads, 1)
+})
+
+test("OneBotv11 群成员与频道上下文在快速分发后仍使用各自权限", async context => {
+  const bot = newBot("OneBotv11")
+  cfg.config["config.other"].master = ["5100:71", "OneBotv11/guild/5100:72"]
+  const events = observe()
+  const peer = await bindSocket(
+    "OneBotv11",
+    new Socket((packet, ws) => answerOne(5100, packet, ws)),
+  )
+  context.after(() => peer.terminate())
+  peer.receive(oneLifecycle(5100))
+  const registered = await until(() => bot.bots[5100])
+  registered.gml.set(61, new Map([[72, { role: "admin" }]]))
+  peer.receive({ ...oneMessage(5100, 72), message_type: "group", group_id: 61 })
+  peer.receive({
+    ...oneMessage(5100, 72),
+    message_type: "guild",
+    guild_id: "game",
+    channel_id: "room",
+  })
+  await until(() => events.length === 2)
+  assert.equal(events[0].isMaster, false)
+  assert.equal(plugins.filtPermission(events[0], { permission: "admin" }), true)
+  assert.equal(events[1].friend, events[1].member)
+  assert.equal(events[1].group.channel_id, "room")
+  assert.equal(events[1].isMaster, true)
+})
+
 test("OneBotv11 并发注册、非所属事件和 Echo、断线重连及旧清理", { timeout: 8000 }, async () => {
   const bot = newBot("OneBotv11")
   const events = observe()
@@ -474,6 +554,8 @@ test("OneBotv11 并发注册、非所属事件和 Echo、断线重连及旧清�
   assert.notEqual(replacementBot, first)
   bot.cleanupBotConnection(primary)
   bot.cleanupBotConnection(competitor)
+  assert.equal(bot.connections.dispatch(first, "message.private", oneMessage(5100, 71)), false)
+  assert.equal(events.length, 3)
   assert.equal(bot[5100], replacementBot)
   assert.equal(connects, 2)
   replacement.terminate()

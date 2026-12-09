@@ -1,7 +1,7 @@
 import cfg from "../../lib/config/config.js"
 import path from "node:path"
 import { ulid } from "ulid"
-import { accountKey, cleanEvent } from "../../lib/security/identity.js"
+import { accountKey } from "../../lib/security/identity.js"
 import { headerValue } from "../../lib/security/server.js"
 
 Bot.adapter.push(
@@ -1067,7 +1067,7 @@ Bot.adapter.push(
         }
         if (!Bot.connections.ready(ws, this, bot)) return
         Bot.makeLog("mark", `${this.name}(${this.id}) ${bot.version.version} 已连接`, bot.self_id)
-        Bot.connections.dispatch(ws, this, `connect.${bot.self_id}`, data)
+        Bot.connections.dispatch(bot, `connect.${bot.self_id}`, data)
         if (bot.cookies["qun.qq.com"])
           for (const i of [
             "aq",
@@ -1108,7 +1108,7 @@ Bot.adapter.push(
       }
     }
 
-    makeMessage(data, ws) {
+    makeMessage(data) {
       data.sender ??= { user_id: data.user_id }
       data.message = this.parseMsg(data.message)
       switch (data.message_type) {
@@ -1141,32 +1141,32 @@ Bot.adapter.push(
         }
         case "guild":
           data.message_type = "group"
-          data.group_id = `${data.guild_id}-${data.channel_id}`
+          this.setGuildContext(data)
           Bot.makeLog(
             "info",
             `频道消息：[${data.sender.nickname}] ${Bot.String(data.message)}`,
             `${data.self_id} <= ${data.group_id}, ${data.user_id}`,
             true,
           )
-          Object.defineProperty(data, "friend", {
-            get() {
-              return this.member || {}
-            },
-          })
           break
         default:
           return
       }
 
       Bot.connections.dispatch(
-        ws,
-        this,
+        data.bot,
         `${data.post_type}.${data.message_type}.${data.sub_type}`,
         data,
       )
     }
 
-    async makeNotice(data, ws) {
+    setGuildContext(data) {
+      data.group_id = `${data.guild_id}-${data.channel_id}`
+      data.group = data.bot.pickGroup(data.group_id)
+      if (data.user_id != null) data.friend = data.member = data.group.pickMember(data.user_id)
+    }
+
+    async makeNotice(data) {
       switch (data.notice_type) {
         case "friend_recall":
           Bot.makeLog(
@@ -1230,7 +1230,7 @@ Bot.adapter.push(
             `${data.self_id} <= ${data.group_id}, ${data.user_id}`,
             true,
           )
-          Bot.connections.dispatch(ws, this, "message.group.normal", {
+          Bot.connections.dispatch(data.bot, "message.group.normal", {
             ...data,
             post_type: "message",
             message_type: "group",
@@ -1362,7 +1362,7 @@ Bot.adapter.push(
             `${data.self_id} <= ${data.user_id}`,
             true,
           )
-          Bot.connections.dispatch(ws, this, "message.private.friend", {
+          Bot.connections.dispatch(data.bot, "message.private.friend", {
             ...data,
             post_type: "message",
             message_type: "private",
@@ -1450,24 +1450,16 @@ Bot.adapter.push(
       notice = notice.join("_")
       if (notice) data.sub_type = notice
 
-      if (data.guild_id && data.channel_id) {
-        data.group_id = `${data.guild_id}-${data.channel_id}`
-        Object.defineProperty(data, "friend", {
-          get() {
-            return this.member || {}
-          },
-        })
-      }
+      if (data.guild_id && data.channel_id) this.setGuildContext(data)
 
       Bot.connections.dispatch(
-        ws,
-        this,
+        data.bot,
         `${data.post_type}.${data.notice_type}.${data.sub_type}`,
         data,
       )
     }
 
-    makeRequest(data, ws) {
+    makeRequest(data) {
       switch (data.request_type) {
         case "friend":
           Bot.makeLog(
@@ -1498,8 +1490,7 @@ Bot.adapter.push(
 
       data.bot.request_list.push(data)
       Bot.connections.dispatch(
-        ws,
-        this,
+        data.bot,
         `${data.post_type}.${data.request_type}.${data.sub_type}`,
         data,
       )
@@ -1513,12 +1504,11 @@ Bot.adapter.push(
     }
 
     message(raw, ws, declaredId) {
-      const packet = JSON.parse(raw)
-      if (!packet || typeof packet !== "object" || Array.isArray(packet)) return
-      if (!packet.post_type && typeof packet.echo === "string")
-        return Bot.connections.resolve(ws, this, packet.echo, packet, packet.self_id)
-      const data = cleanEvent(packet)
-      data.raw = Bot.String(raw)
+      const source = String(raw)
+      const data = JSON.parse(source)
+      if (!data || typeof data !== "object") return
+      if (!data.post_type && typeof data.echo === "string")
+        return Bot.connections.resolve(ws, this, data.echo, data, data.self_id)
 
       if (data.post_type === "meta_event" && data.meta_event_type === "lifecycle") {
         if (
@@ -1532,13 +1522,17 @@ Bot.adapter.push(
           if (Bot.connections.get(ws, this, data.self_id)) Bot.connections.terminate(ws, this)
           return
         }
-        if ([undefined, "connect", "enable"].includes(data.sub_type)) return this.connect(data, ws)
+        if ([undefined, "connect", "enable"].includes(data.sub_type)) {
+          data.raw = source
+          return this.connect(data, ws)
+        }
         return
       }
       const bot = Bot.connections.get(ws, this, data.self_id)
       if (!bot) return
       data.bot = bot
       data.self_id = bot.self_id
+      data.raw = source
       switch (data.post_type) {
         case "meta_event":
           if (data.meta_event_type === "heartbeat") return this.heartbeat(data)
@@ -1546,13 +1540,13 @@ Bot.adapter.push(
         case "message_sent":
           data.post_type = "message"
           data.message_sent = true
-          return this.makeMessage(data, ws)
+          return this.makeMessage(data)
         case "message":
-          return this.makeMessage(data, ws)
+          return this.makeMessage(data)
         case "notice":
-          return this.makeNotice(data, ws)
+          return this.makeNotice(data)
         case "request":
-          return this.makeRequest(data, ws)
+          return this.makeRequest(data)
       }
     }
 

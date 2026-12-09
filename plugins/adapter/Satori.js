@@ -388,7 +388,7 @@ Bot.adapter.push(
           Bot.makeLog("warn", `未知消息类型：${data.message_type}`, data.self_id)
       }
 
-      Bot.connections.dispatch(data.bot.ws, this, `${data.post_type}.${data.message_type}`, data)
+      Bot.connections.dispatch(data.bot, `${data.post_type}.${data.message_type}`, data)
     }
 
     pickFriend(data, user_id) {
@@ -499,7 +499,7 @@ Bot.adapter.push(
       const { bot, fresh } = registration
       bot.status = login.status
       if (fresh && Bot.connections.ready(ws, this, bot)) {
-        Bot.connections.dispatch(ws, this, `connect.${selfId}`, { self_id: selfId })
+        Bot.connections.dispatch(bot, `connect.${selfId}`, { self_id: selfId })
         Bot.emit("online", bot)
         Bot.makeLog("mark", "Satori Bot 已连接", selfId)
       }
@@ -543,11 +543,7 @@ Bot.adapter.push(
 
         if (
           !Bot.connections.open(ws, this, {
-            message: raw => {
-              if (this.ws !== ws) return
-              this.handleWebSocketMessage(JSON.parse(raw), ws)
-              if (this.readyWs === ws) clearTimeout(readyTimer)
-            },
+            message: raw => this.handleWebSocketMessage(JSON.parse(raw), ws, readyTimer),
           })
         )
           return
@@ -586,8 +582,7 @@ Bot.adapter.push(
       })
     }
 
-    handleWebSocketMessage(message, ws) {
-      if (ws !== this.ws || !Bot.connections.signal(ws, this)) return
+    handleWebSocketMessage(message, ws, readyTimer) {
       switch (message?.op) {
         case 0: // EVENT
           if (this.readyWs === ws && message.body) {
@@ -600,9 +595,8 @@ Bot.adapter.push(
               const bot = scope && Bot.connections.get(ws, this, id, scope)
               if (bot) Bot.connections.remove(ws, this, id, bot)
             } else if (event.type === "message-created") {
-              const scope = this.loginScope(event.login)
-              const bot = scope && Bot.connections.get(ws, this, event.login?.user?.id, scope)
-              if (bot) {
+              const bot = Bot.connections.get(ws, this, event.login?.user?.id)
+              if (bot && bot.platform === (event.login.platform ?? this.platform)) {
                 const yunzaiMsg = this.makeMsg(event)
                 this.makeArray(yunzaiMsg, bot)
                 this.makeMessage(yunzaiMsg)
@@ -612,11 +606,12 @@ Bot.adapter.push(
           break
 
         case 2: // PONG
-          this.awaitingPong = false
+          if (this.ws === ws) this.awaitingPong = false
           break
 
         case 4: // READY
-          if (this.readyWs !== ws && Array.isArray(message.body?.logins)) {
+          if (this.ws === ws && this.readyWs !== ws && Array.isArray(message.body?.logins)) {
+            clearTimeout(readyTimer)
             this.readyWs = ws
             for (const login of message.body.logins) this.ensureBot(login, ws)
           }

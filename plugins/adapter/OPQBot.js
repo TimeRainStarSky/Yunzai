@@ -254,7 +254,7 @@ Bot.adapter.push(
     }
 
     makeFriendMessage(bot, data) {
-      if (!data.MsgBody) return
+      if (!data?.MsgBody) return
       data = this.makeMessage(bot, data)
       data.message_type = "private"
 
@@ -266,11 +266,11 @@ Bot.adapter.push(
         `${data.self_id} <= ${data.user_id}`,
         true,
       )
-      Bot.connections.dispatch(bot.ws, this, `${data.post_type}.${data.message_type}`, data)
+      Bot.connections.dispatch(bot, `${data.post_type}.${data.message_type}`, data)
     }
 
     makeGroupMessage(bot, data) {
-      if (!data.MsgBody) return
+      if (!data?.MsgBody) return
       data = this.makeMessage(bot, data)
       data.message_type = "group"
       data.sender.card = data.event.MsgHead.GroupInfo.GroupCard
@@ -292,7 +292,7 @@ Bot.adapter.push(
         `${data.self_id} <= ${data.group_id}, ${data.user_id}`,
         true,
       )
-      Bot.connections.dispatch(bot.ws, this, `${data.post_type}.${data.message_type}`, data)
+      Bot.connections.dispatch(bot, `${data.post_type}.${data.message_type}`, data)
     }
 
     makeEvent(bot, data) {
@@ -350,7 +350,7 @@ Bot.adapter.push(
       if (!registration?.fresh || !Bot.connections.ready(ws, this, registration.bot)) return
 
       Bot.makeLog("mark", `${this.name}(${this.id}) ${this.version} 已连接`, id)
-      Bot.connections.dispatch(ws, this, `connect.${id}`, { self_id: id })
+      Bot.connections.dispatch(registration.bot, `connect.${id}`, { self_id: id })
       return registration.bot
     }
 
@@ -360,14 +360,17 @@ Bot.adapter.push(
       if (data.CurrentPacket) {
         const id = data.CurrentQQ
         const packet = data.CurrentPacket
-        if (
-          typeof packet.EventName !== "string" ||
-          !packet.EventName.startsWith("ON_EVENT_") ||
-          !packet.EventData ||
-          typeof packet.EventData !== "object"
-        )
-          return
-        const bot = Bot.connections.get(ws, this, id) || this.makeBot(id, ws)
+        let bot = Bot.connections.get(ws, this, id)
+        if (!bot) {
+          if (
+            typeof packet.EventName !== "string" ||
+            !packet.EventName.startsWith("ON_EVENT_") ||
+            !packet.EventData ||
+            typeof packet.EventData !== "object"
+          )
+            return
+          bot = this.makeBot(id, ws)
+        }
         if (bot) return this.makeEvent(bot, packet)
       } else if (data.CgiBaseResponse && accountKey(data.ReqId)) {
         return Bot.connections.resolve(

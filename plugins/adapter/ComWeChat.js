@@ -1,6 +1,6 @@
 import cfg from "../../lib/config/config.js"
 import { ulid } from "ulid"
-import { accountKey, cleanEvent } from "../../lib/security/identity.js"
+import { accountKey } from "../../lib/security/identity.js"
 
 Bot.adapter.push(
   new (class ComWeChatAdapter {
@@ -325,7 +325,7 @@ Bot.adapter.push(
         }
         if (!Bot.connections.ready(ws, this, bot)) return
         Bot.makeLog("mark", `${this.name}(${this.id}) 已连接`, bot.self_id)
-        Bot.connections.dispatch(ws, this, `connect.${bot.self_id}`, data)
+        Bot.connections.dispatch(bot, `connect.${bot.self_id}`, data)
         bot.getFriendMap().catch(() => {})
         bot.getGroupMemberMap().catch(() => {})
       } catch {
@@ -334,7 +334,7 @@ Bot.adapter.push(
       }
     }
 
-    makeMessage(data, ws) {
+    makeMessage(data) {
       data.post_type = data.type
       data.message_type = data.detail_type
       data.raw_message = data.alt_message
@@ -385,10 +385,10 @@ Bot.adapter.push(
           return
       }
 
-      Bot.connections.dispatch(ws, this, `${data.post_type}.${data.message_type}`, data)
+      Bot.connections.dispatch(data.bot, `${data.post_type}.${data.message_type}`, data)
     }
 
-    makeNotice(data, ws) {
+    makeNotice(data) {
       data.post_type = data.type
       if (data.group_id) data.notice_type = "group"
       else data.notice_type = "friend"
@@ -476,14 +476,13 @@ Bot.adapter.push(
       if (!data.sub_type) data.sub_type = data.detail_type.split("_").pop()
 
       Bot.connections.dispatch(
-        ws,
-        this,
+        data.bot,
         `${data.post_type}.${data.notice_type}.${data.sub_type}`,
         data,
       )
     }
 
-    makeRequest(data, ws) {
+    makeRequest(data) {
       data.post_type = data.type
       if (data.group_id) data.notice_type = "group"
       else data.notice_type = "friend"
@@ -505,33 +504,32 @@ Bot.adapter.push(
 
       data.request_type = data.group_id ? "group" : "friend"
       Bot.connections.dispatch(
-        ws,
-        this,
+        data.bot,
         `${data.post_type}.${data.request_type}.${data.sub_type}`,
         data,
       )
     }
 
     message(raw, ws) {
-      const packet = JSON.parse(raw)
-      if (!packet || typeof packet !== "object" || Array.isArray(packet)) return
-      if (packet.self?.platform != null && packet.self.platform !== "wechat") return
-      if (!packet.type && typeof packet.echo === "string")
+      const source = String(raw)
+      const data = JSON.parse(source)
+      if (!data || typeof data !== "object") return
+      if (data.self?.platform != null && data.self.platform !== "wechat") return
+      if (!data.type && typeof data.echo === "string")
         return Bot.connections.resolve(
           ws,
           this,
-          packet.echo,
-          packet,
-          packet.self?.user_id ?? packet.self_id,
+          data.echo,
+          data,
+          data.self?.user_id ?? data.self_id,
         )
-      const data = cleanEvent(packet)
-      data.raw = Bot.String(raw)
 
       if (
         data.type === "meta" &&
         data.detail_type === "status_update" &&
         Array.isArray(data.status?.bots)
       ) {
+        data.raw = source
         return Promise.all(
           data.status.bots.map(online => {
             if (
@@ -552,13 +550,14 @@ Bot.adapter.push(
       if (!bot) return
       data.bot = bot
       data.self_id = bot.self_id
+      data.raw = source
       switch (data.type) {
         case "message":
-          return this.makeMessage(data, ws)
+          return this.makeMessage(data)
         case "notice":
-          return this.makeNotice(data, ws)
+          return this.makeNotice(data)
         case "request":
-          return this.makeRequest(data, ws)
+          return this.makeRequest(data)
       }
     }
 

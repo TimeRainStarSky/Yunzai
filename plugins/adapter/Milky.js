@@ -4,7 +4,7 @@ import fetch from "node-fetch"
 import { WebSocket } from "ws"
 import fs from "node:fs"
 import YAML from "yaml"
-import { accountKey, cleanEvent } from "../../lib/security/identity.js"
+import { accountKey, idKey } from "../../lib/security/identity.js"
 import { headerValue, sameSecret } from "../../lib/security/server.js"
 
 Bot.adapter.push(
@@ -122,9 +122,10 @@ Bot.adapter.push(
             ? sameSecret(headerValue(req, "authorization"), `Bearer ${token}`)
             : sameSecret(credential, token)
         if (!authenticated) return res.sendStatus(401)
-        if (!Bot.connections.singleBot(connection, this)) return res.sendStatus(503)
+        const bot = Bot.connections.singleBot(connection, this)
+        if (!bot) return res.sendStatus(503)
         try {
-          res.sendStatus(this.handleEvent(req.body, connection) ? 200 : 400)
+          res.sendStatus(this.handleEvent(req.body, connection, bot) ? 200 : 400)
         } catch {
           Bot.makeLog("warn", "忽略无效 Webhook 事件", "Milky")
           res.sendStatus(500)
@@ -172,7 +173,7 @@ Bot.adapter.push(
         if (!registration?.fresh) return
         const { bot } = registration
         if (!Bot.connections.ready(ws, this, bot)) return
-        Bot.connections.dispatch(ws, this, `connect.${self_id}`, { self_id })
+        Bot.connections.dispatch(bot, `connect.${self_id}`, { self_id })
         bot.getFriendMap().catch(() => {})
         bot.getGroupMap().catch(() => {})
         this.syncImplInfo(bot).catch(() => {})
@@ -409,16 +410,11 @@ Bot.adapter.push(
       return ret
     }
 
-    handleEvent(data, ws) {
+    handleEvent(data, ws, bot = Bot.connections.singleBot(ws, this)) {
       if (!data?.event_type || typeof data.data !== "object" || !data.data) return false
-      const bot = Bot.connections.singleBot(ws, this)
-      if (
-        !bot ||
-        (data.self_id !== undefined && accountKey(data.self_id) !== accountKey(bot.self_id))
-      )
-        return false
+      if (!bot || (data.self_id !== undefined && idKey(data.self_id) !== bot.self_id)) return false
       const event = {
-        ...cleanEvent(data.data),
+        ...data.data,
         event_type: data.event_type,
         raw: data,
         self_id: bot.self_id,
@@ -427,7 +423,7 @@ Bot.adapter.push(
 
       switch (data.event_type) {
         case "message_receive":
-          this.makeMessage(event, ws)
+          this.makeMessage(event)
           break
 
         case "message_recall":
@@ -442,14 +438,14 @@ Bot.adapter.push(
         case "group_whole_mute":
         case "group_essence_message_change":
         case "friend_file_upload":
-          this.makeNotice(event, ws)
+          this.makeNotice(event)
           break
 
         case "friend_request":
         case "group_join_request":
         case "group_invited_join_request":
         case "group_invitation":
-          this.makeRequest(event, ws)
+          this.makeRequest(event)
           break
         case "bot_offline":
           Bot.connections.terminate(ws, this)
@@ -460,16 +456,12 @@ Bot.adapter.push(
       return true
     }
 
-    makeMessage(data, ws) {
+    makeMessage(data) {
       data.post_type = "message"
       data.message_type = data.message_scene === "group" ? "group" : "private"
       data.user_id = accountKey(data.sender_id)
       if (data.message_type === "group") data.group_id = String(data.peer_id)
       data.message_id = String(data.message_seq)
-
-      delete data.group
-      delete data.group_member
-      delete data.friend
 
       data.message = this.parseMsg(data.segments)
       data.raw_message = data.message
@@ -509,10 +501,10 @@ Bot.adapter.push(
         Bot.makeLog("info", `好友消息：[${user_name || data.user_id}] ${logMsg}`, logUin)
       }
 
-      Bot.connections.dispatch(ws, this, `${data.post_type}.${data.message_type}.normal`, data)
+      Bot.connections.dispatch(data.bot, `${data.post_type}.${data.message_type}.normal`, data)
     }
 
-    makeNotice(data, ws) {
+    makeNotice(data) {
       data.post_type = "notice"
 
       switch (data.event_type) {
@@ -709,14 +701,13 @@ Bot.adapter.push(
       }
 
       Bot.connections.dispatch(
-        ws,
-        this,
+        data.bot,
         `${data.post_type}.${data.notice_type}.${data.sub_type || ""}`,
         data,
       )
     }
 
-    makeRequest(data, ws) {
+    makeRequest(data) {
       data.post_type = "request"
 
       if (data.event_type === "friend_request") {
@@ -779,8 +770,7 @@ Bot.adapter.push(
       }
 
       Bot.connections.dispatch(
-        ws,
-        this,
+        data.bot,
         `${data.post_type}.${data.request_type}.${data.sub_type}`,
         data,
       )
