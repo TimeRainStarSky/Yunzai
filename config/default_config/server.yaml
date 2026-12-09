@@ -6,7 +6,7 @@ port: 2536
 host:
 # 服务器缺省跳转地址
 redirect: https://git.trss.me/Yunzai
-# 不配置时只接受直连回环。局域网、Docker 跨容器和反向代理均应配置鉴权并使用 TLS。
+# 未配置鉴权时仅允许本机回环直连。局域网、Docker 跨容器和反向代理访问须配置鉴权。
 # 所有配置的请求头均须匹配（自定义名称和值须为字符串）。请使用独立的高熵随机凭据。
 auth:
 #  Authorization: "Bearer <access_token>"
