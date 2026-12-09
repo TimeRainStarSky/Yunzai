@@ -3,6 +3,8 @@ switch (process.env.app_type || process.argv[2]) {
     const cfg = (await import("./lib/config/config.js")).default
     await fetch(`http://localhost:${cfg.server.port}/exit`, {
       headers: cfg.server.auth || undefined,
+      method: "POST",
+      signal: AbortSignal.timeout(5000),
     }).catch(() => {})
     process.exit()
   }

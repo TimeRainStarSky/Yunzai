@@ -1,12 +1,12 @@
 import cfg from "../../lib/config/config.js"
 import { ulid } from "ulid"
+import { accountKey } from "../../lib/security/identity.js"
 
 Bot.adapter.push(
   new (class ComWeChatAdapter {
     id = "WeChat"
     name = "ComWeChat"
     path = this.name
-    echo = new Map()
     timeout = 60000
 
     makeLog(msg) {
@@ -15,29 +15,15 @@ Bot.adapter.push(
 
     sendApi(data, ws, action, params = {}) {
       const echo = ulid()
-      const request = { action, params, echo }
-      ws.sendMsg(request)
-      const cache = Promise.withResolvers()
-      this.echo.set(echo, cache)
-      const timeout = setTimeout(() => {
-        cache.reject(Bot.makeError("请求超时", request, { timeout: this.timeout }))
-        Bot.makeLog("error", ["请求超时", request], data.self_id)
-        ws.terminate()
-      }, this.timeout)
-
-      return cache.promise
-        .then(data => {
-          if (data.retcode !== 0) throw Bot.makeError(data.message, request, { error: data })
-          return data.data
-            ? new Proxy(data, {
-                get: (target, prop) => target.data[prop] ?? target[prop],
-              })
-            : data
-        })
-        .finally(() => {
-          clearTimeout(timeout)
-          this.echo.delete(echo)
-        })
+      const request = { action, params, echo, self: data.self }
+      return Bot.connections.request(ws, this, data.bot, echo, request, this.timeout).then(data => {
+        if (data.retcode !== 0) throw Bot.makeError(data.message, request, { error: data })
+        return data.data
+          ? new Proxy(data, {
+              get: (target, prop) => target.data[prop] ?? target[prop],
+            })
+          : data
+      })
     }
 
     async uploadFile(data, file) {
@@ -290,9 +276,7 @@ Bot.adapter.push(
     }
 
     async connect(data, ws) {
-      for (const bot of data.status.bots) data.self_id = bot.self.user_id
-
-      Bot[data.self_id] = {
+      const registration = Bot.connections.reserve(ws, this, data.self_id, () => ({
         adapter: this,
         ws: ws,
         sendApi: this.sendApi.bind(this, data, ws),
@@ -326,27 +310,28 @@ Bot.adapter.push(
         getGroupMemberMap: this.getGroupMemberMap.bind(this, data),
         gl: new Map(),
         gml: new Map(),
+      }))
+      if (!registration?.fresh) return
+      const bot = (data.bot = registration.bot)
+      try {
+        const info = await bot.sendApi("get_self_info")
+        if (accountKey(info.data?.user_id) !== accountKey(bot.self_id))
+          throw new Error("Bot ID 不一致")
+        bot.info = info.data
+        bot.version = {
+          ...(await bot.sendApi("get_version").catch(err => err.error ?? {})).data,
+          id: this.id,
+          name: this.name,
+        }
+        if (!Bot.connections.ready(ws, this, bot)) return
+        Bot.makeLog("mark", `${this.name}(${this.id}) 已连接`, bot.self_id)
+        Bot.connections.dispatch(bot, `connect.${bot.self_id}`, data)
+        bot.getFriendMap().catch(() => {})
+        bot.getGroupMemberMap().catch(() => {})
+      } catch {
+        Bot.makeLog("warn", "Bot 初始化失败或身份不符", this.name)
+        Bot.connections.remove(ws, this, bot.self_id, bot)
       }
-      data.bot = Bot[data.self_id]
-
-      if (!Bot.uin.includes(data.self_id)) Bot.uin.push(data.self_id)
-
-      data.bot.info = (await data.bot.sendApi("get_self_info").catch(i => i.error)).data
-      data.bot.version = {
-        ...(await data.bot.sendApi("get_version").catch(i => i.error)).data,
-        id: this.id,
-        name: this.name,
-      }
-
-      data.bot.getFriendMap()
-      data.bot.getGroupMemberMap()
-
-      Bot.makeLog(
-        "mark",
-        `${this.name}(${this.id}) ${data.bot.version.impl}-${data.bot.version.version} 已连接`,
-        data.self_id,
-      )
-      Bot.em(`connect.${data.self_id}`, data)
     }
 
     makeMessage(data) {
@@ -397,10 +382,10 @@ Bot.adapter.push(
           )
           break
         default:
-          Bot.makeLog("warn", `未知消息：${logger.magenta(data.raw)}`, data.self_id)
+          return
       }
 
-      Bot.em(`${data.post_type}.${data.message_type}`, data)
+      Bot.connections.dispatch(data.bot, `${data.post_type}.${data.message_type}`, data)
     }
 
     makeNotice(data) {
@@ -486,11 +471,15 @@ Bot.adapter.push(
           )
           break
         default:
-          Bot.makeLog("warn", `未知通知：${logger.magenta(data.raw)}`, data.self_id)
+          Bot.makeLog("warn", "未知 ComWeChat 通知", this.name)
       }
       if (!data.sub_type) data.sub_type = data.detail_type.split("_").pop()
 
-      Bot.em(`${data.post_type}.${data.notice_type}.${data.sub_type}`, data)
+      Bot.connections.dispatch(
+        data.bot,
+        `${data.post_type}.${data.notice_type}.${data.sub_type}`,
+        data,
+      )
     }
 
     makeRequest(data) {
@@ -509,71 +498,76 @@ Bot.adapter.push(
           data.sub_type = "add"
           break
         default:
-          Bot.makeLog("warn", `未知请求：${logger.magenta(data.raw)}`, data.self_id)
+          return
       }
       if (!data.sub_type) data.sub_type = data.detail_type.split("_").pop()
 
-      Bot.em(`${data.post_type}.${data.request_type}.${data.sub_type}`, data)
+      data.request_type = data.group_id ? "group" : "friend"
+      Bot.connections.dispatch(
+        data.bot,
+        `${data.post_type}.${data.request_type}.${data.sub_type}`,
+        data,
+      )
     }
 
-    makeMeta(data, ws) {
-      switch (data.detail_type) {
-        case "heartbeat":
-          break
-        case "connect":
-          break
-        case "status_update":
-          this.connect(data, ws)
-          break
-        default:
-          Bot.makeLog("warn", `未知消息：${logger.magenta(data.raw)}`, data.self_id)
-      }
-    }
+    message(raw, ws) {
+      const source = String(raw)
+      const data = JSON.parse(source)
+      if (!data || typeof data !== "object") return
+      if (data.self?.platform != null && data.self.platform !== "wechat") return
+      if (!data.type && typeof data.echo === "string")
+        return Bot.connections.resolve(
+          ws,
+          this,
+          data.echo,
+          data,
+          data.self?.user_id ?? data.self_id,
+        )
 
-    message(data, ws) {
-      try {
-        data = {
-          ...JSON.parse(data),
-          raw: Bot.String(data),
-        }
-      } catch (err) {
-        return Bot.makeLog("error", ["解码数据失败", data, err])
+      if (
+        data.type === "meta" &&
+        data.detail_type === "status_update" &&
+        Array.isArray(data.status?.bots)
+      ) {
+        data.raw = source
+        return Promise.all(
+          data.status.bots.map(online => {
+            if (
+              !online?.self ||
+              (online.self.platform != null && online.self.platform !== "wechat")
+            )
+              return
+            const self_id = online.self.user_id
+            if (online.online === false) return Bot.connections.remove(ws, this, self_id)
+            return this.connect(
+              { ...data, self: { platform: "wechat", user_id: self_id }, self_id },
+              ws,
+            )
+          }),
+        )
       }
-
-      if (data.self?.user_id) {
-        data.self_id = data.self.user_id
-      } else {
-        data.self_id = data.id
+      const bot = Bot.connections.get(ws, this, data.self?.user_id)
+      if (!bot) return
+      data.bot = bot
+      data.self_id = bot.self_id
+      data.raw = source
+      switch (data.type) {
+        case "message":
+          return this.makeMessage(data)
+        case "notice":
+          return this.makeNotice(data)
+        case "request":
+          return this.makeRequest(data)
       }
-
-      if (data.type) {
-        if (data.type !== "meta" && !Bot.uin.includes(data.self_id)) {
-          Bot.makeLog("warn", `找不到对应Bot，忽略消息：${logger.magenta(data.raw)}`, data.self_id)
-          return false
-        }
-        data.bot = Bot[data.self_id]
-
-        switch (data.type) {
-          case "meta":
-            return this.makeMeta(data, ws)
-          case "message":
-            return this.makeMessage(data)
-          case "notice":
-            return this.makeNotice(data)
-          case "request":
-            return this.makeRequest(data)
-        }
-      } else if (data.echo) {
-        const cache = this.echo.get(data.echo)
-        if (cache) return cache.resolve(data)
-      }
-      Bot.makeLog("warn", `未知消息：${logger.magenta(data.raw)}`, data.self_id)
     }
 
     load() {
       if (!Array.isArray(Bot.wsf[this.path])) Bot.wsf[this.path] = []
-      Bot.wsf[this.path].push((ws, ...args) =>
-        ws.on("message", data => this.message(data, ws, ...args)),
+      Bot.wsf[this.path].push(ws =>
+        Bot.connections.open(ws, this, {
+          heartbeat: 30000,
+          message: data => this.message(data, ws),
+        }),
       )
     }
   })(),

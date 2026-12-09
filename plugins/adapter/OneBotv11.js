@@ -1,13 +1,14 @@
 import cfg from "../../lib/config/config.js"
 import path from "node:path"
 import { ulid } from "ulid"
+import { accountKey } from "../../lib/security/identity.js"
+import { headerValue } from "../../lib/security/server.js"
 
 Bot.adapter.push(
   new (class OneBotv11Adapter {
     id = "QQ"
     name = "OneBotv11"
     path = this.name
-    echo = new Map()
     timeout = 60000
 
     makeLog(msg) {
@@ -17,29 +18,15 @@ Bot.adapter.push(
     sendApi(data, ws, action, params = {}) {
       const echo = ulid()
       const request = { action, params, echo }
-      ws.sendMsg(request)
-      const cache = Promise.withResolvers()
-      this.echo.set(echo, cache)
-      const timeout = setTimeout(() => {
-        cache.reject(Bot.makeError("请求超时", request, { timeout: this.timeout }))
-        Bot.makeLog("error", ["请求超时", request], data.self_id)
-        ws.terminate()
-      }, this.timeout)
-
-      return cache.promise
-        .then(data => {
-          if (data.retcode !== 0 && data.retcode !== 1)
-            throw Bot.makeError(data.msg || data.wording, request, { error: data })
-          return data.data
-            ? new Proxy(data, {
-                get: (target, prop) => target.data[prop] ?? target[prop],
-              })
-            : data
-        })
-        .finally(() => {
-          clearTimeout(timeout)
-          this.echo.delete(echo)
-        })
+      return Bot.connections.request(ws, this, data.bot, echo, request, this.timeout).then(data => {
+        if (data.retcode !== 0 && data.retcode !== 1)
+          throw Bot.makeError(data.msg || data.wording, request, { error: data })
+        return data.data
+          ? new Proxy(data, {
+              get: (target, prop) => target.data[prop] ?? target[prop],
+            })
+          : data
+      })
     }
 
     async makeFile(file, opts) {
@@ -971,7 +958,7 @@ Bot.adapter.push(
     }
 
     async connect(data, ws) {
-      Bot[data.self_id] = {
+      const registration = Bot.connections.reserve(ws, this, data.self_id, () => ({
         adapter: this,
         ws: ws,
         sendApi: this.sendApi.bind(this, data, ws),
@@ -1049,77 +1036,80 @@ Bot.adapter.push(
         getCsrfToken() {
           return this.bkn
         },
-      }
-      data.bot = Bot[data.self_id]
-
-      if (!Bot.uin.includes(data.self_id)) Bot.uin.push(data.self_id)
-
-      data.bot
-        .sendApi("_set_model_show", {
-          model: data.bot.model,
-          model_show: data.bot.model,
-        })
-        .catch(() => {})
-
-      data.bot.info = (await data.bot.sendApi("get_login_info").catch(i => i.error)).data
-      data.bot.guild_info = (
-        await data.bot.sendApi("get_guild_service_profile").catch(i => i.error)
-      ).data
-      data.bot.clients = (await data.bot.sendApi("get_online_clients").catch(i => i.error)).clients
-      data.bot.version = {
-        ...(await data.bot.sendApi("get_version_info").catch(i => i.error)).data,
-        id: this.id,
-        name: this.name,
-        get version() {
-          return this.app_full_name || `${this.app_name} v${this.app_version}`
-        },
-      }
-
-      if (
-        (data.bot.cookies["qun.qq.com"] = (
-          await data.bot.sendApi("get_cookies", { domain: "qun.qq.com" }).catch(i => i.error)
-        ).cookies)
-      )
-        for (const i of [
-          "aq",
-          "connect",
-          "docs",
-          "game",
-          "gamecenter",
-          "haoma",
-          "id",
-          "kg",
-          "mail",
-          "mma",
-          "office",
-          "openmobile",
-          "qqweb",
-          "qzone",
-          "ti",
-          "v",
-          "vip",
-          "y",
-        ]) {
-          const domain = `${i}.qq.com`
-          data.bot.cookies[domain] = await data.bot
-            .sendApi("get_cookies", { domain })
-            .then(i => i.cookies)
-            .catch(i => i.error)
+      }))
+      if (!registration?.fresh) return
+      const bot = (data.bot = registration.bot)
+      try {
+        const login = await bot.sendApi("get_login_info")
+        if (accountKey(login.data?.user_id) !== accountKey(bot.self_id))
+          throw new Error("Bot ID 不一致")
+        bot.info = login.data
+        const optional = (action, params) =>
+          bot.sendApi(action, params).catch(err => err.error ?? {})
+        const [guild, online, version, cookies, csrf] = await Promise.all([
+          optional("get_guild_service_profile"),
+          optional("get_online_clients"),
+          optional("get_version_info"),
+          optional("get_cookies", { domain: "qun.qq.com" }),
+          optional("get_csrf_token"),
+        ])
+        bot.guild_info = guild.data
+        bot.clients = online.clients
+        bot.cookies["qun.qq.com"] = cookies.cookies
+        bot.bkn = csrf.token
+        bot.version = {
+          ...version.data,
+          id: this.id,
+          name: this.name,
+          get version() {
+            return this.app_full_name || `${this.app_name} v${this.app_version}`
+          },
         }
-      data.bot.bkn = (await data.bot.sendApi("get_csrf_token").catch(i => i.error)).token
-
-      data.bot.getFriendMap()
-      data.bot.getGroupMemberMap()
-
-      Bot.makeLog(
-        "mark",
-        `${this.name}(${this.id}) ${data.bot.version.version} 已连接`,
-        data.self_id,
-      )
-      Bot.em(`connect.${data.self_id}`, data)
+        if (!Bot.connections.ready(ws, this, bot)) return
+        Bot.makeLog("mark", `${this.name}(${this.id}) ${bot.version.version} 已连接`, bot.self_id)
+        Bot.connections.dispatch(bot, `connect.${bot.self_id}`, data)
+        if (bot.cookies["qun.qq.com"])
+          for (const i of [
+            "aq",
+            "connect",
+            "docs",
+            "game",
+            "gamecenter",
+            "haoma",
+            "id",
+            "kg",
+            "mail",
+            "mma",
+            "office",
+            "openmobile",
+            "qqweb",
+            "qzone",
+            "ti",
+            "v",
+            "vip",
+            "y",
+          ]) {
+            if (!Bot.connections.current(bot)) return
+            const domain = `${i}.qq.com`
+            bot.cookies[domain] = await bot
+              .sendApi("get_cookies", { domain })
+              .then(i => i.cookies)
+              .catch(i => i.error)
+          }
+        if (!Bot.connections.current(bot)) return
+        optional("_set_model_show", { model: bot.model, model_show: bot.model })
+        bot.getFriendMap().catch(() => {})
+        bot.getGroupMemberMap().catch(() => {})
+      } catch {
+        if (Bot.connections.signal(ws, this)) {
+          Bot.makeLog("warn", "Bot 初始化失败或身份不符", this.name)
+          Bot.connections.terminate(ws, this)
+        }
+      }
     }
 
     makeMessage(data) {
+      data.sender ??= { user_id: data.user_id }
       data.message = this.parseMsg(data.message)
       switch (data.message_type) {
         case "private": {
@@ -1151,24 +1141,29 @@ Bot.adapter.push(
         }
         case "guild":
           data.message_type = "group"
-          data.group_id = `${data.guild_id}-${data.channel_id}`
+          this.setGuildContext(data)
           Bot.makeLog(
             "info",
             `频道消息：[${data.sender.nickname}] ${Bot.String(data.message)}`,
             `${data.self_id} <= ${data.group_id}, ${data.user_id}`,
             true,
           )
-          Object.defineProperty(data, "friend", {
-            get() {
-              return this.member || {}
-            },
-          })
           break
         default:
-          Bot.makeLog("warn", `未知消息：${logger.magenta(data.raw)}`, data.self_id)
+          return
       }
 
-      Bot.em(`${data.post_type}.${data.message_type}.${data.sub_type}`, data)
+      Bot.connections.dispatch(
+        data.bot,
+        `${data.post_type}.${data.message_type}.${data.sub_type}`,
+        data,
+      )
+    }
+
+    setGuildContext(data) {
+      data.group_id = `${data.guild_id}-${data.channel_id}`
+      data.group = data.bot.pickGroup(data.group_id)
+      if (data.user_id != null) data.friend = data.member = data.group.pickMember(data.user_id)
     }
 
     async makeNotice(data) {
@@ -1235,13 +1230,15 @@ Bot.adapter.push(
             `${data.self_id} <= ${data.group_id}, ${data.user_id}`,
             true,
           )
-          Bot.em("message.group.normal", {
+          Bot.connections.dispatch(data.bot, "message.group.normal", {
             ...data,
             post_type: "message",
             message_type: "group",
             sub_type: "normal",
             message: [{ ...data.file, type: "file" }],
             raw_message: `[文件：${data.file.name}]`,
+            user_id: data.user_id,
+            sender: { user_id: data.user_id },
           })
           break
         case "group_ban":
@@ -1346,7 +1343,7 @@ Bot.adapter.push(
               )
               break
             default:
-              Bot.makeLog("warn", `未知通知：${logger.magenta(data.raw)}`, data.self_id)
+              Bot.makeLog("warn", "未知 OneBotv11 通知", this.name)
           }
           break
         case "group_card":
@@ -1365,7 +1362,7 @@ Bot.adapter.push(
             `${data.self_id} <= ${data.user_id}`,
             true,
           )
-          Bot.em("message.private.friend", {
+          Bot.connections.dispatch(data.bot, "message.private.friend", {
             ...data,
             post_type: "message",
             message_type: "private",
@@ -1445,7 +1442,7 @@ Bot.adapter.push(
           Bot.sendMasterMsg(`[${data.self_id}] ${data.tag || "账号下线"}：${data.message}`)
           break
         default:
-          Bot.makeLog("warn", `未知通知：${logger.magenta(data.raw)}`, data.self_id)
+          Bot.makeLog("warn", "未知 OneBotv11 通知", this.name)
       }
 
       let notice = data.notice_type.split("_")
@@ -1453,16 +1450,13 @@ Bot.adapter.push(
       notice = notice.join("_")
       if (notice) data.sub_type = notice
 
-      if (data.guild_id && data.channel_id) {
-        data.group_id = `${data.guild_id}-${data.channel_id}`
-        Object.defineProperty(data, "friend", {
-          get() {
-            return this.member || {}
-          },
-        })
-      }
+      if (data.guild_id && data.channel_id) this.setGuildContext(data)
 
-      Bot.em(`${data.post_type}.${data.notice_type}.${data.sub_type}`, data)
+      Bot.connections.dispatch(
+        data.bot,
+        `${data.post_type}.${data.notice_type}.${data.sub_type}`,
+        data,
+      )
     }
 
     makeRequest(data) {
@@ -1491,72 +1485,81 @@ Bot.adapter.push(
           }
           break
         default:
-          Bot.makeLog("warn", `未知请求：${logger.magenta(data.raw)}`, data.self_id)
+          return
       }
 
       data.bot.request_list.push(data)
-      Bot.em(`${data.post_type}.${data.request_type}.${data.sub_type}`, data)
+      Bot.connections.dispatch(
+        data.bot,
+        `${data.post_type}.${data.request_type}.${data.sub_type}`,
+        data,
+      )
     }
 
     heartbeat(data) {
-      if (data.status) Object.assign(data.bot.stat, data.status)
+      const { online, good, stat } = data.status ?? {}
+      if (typeof online === "boolean") data.bot.stat.online = online
+      if (typeof good === "boolean") data.bot.stat.good = good
+      if (stat && typeof stat === "object") data.bot.stat.stat = stat
     }
 
-    makeMeta(data, ws) {
-      switch (data.meta_event_type) {
-        case "heartbeat":
-          this.heartbeat(data)
+    message(raw, ws, declaredId) {
+      const source = String(raw)
+      const data = JSON.parse(source)
+      if (!data || typeof data !== "object") return
+      if (!data.post_type && typeof data.echo === "string")
+        return Bot.connections.resolve(ws, this, data.echo, data, data.self_id)
+
+      if (data.post_type === "meta_event" && data.meta_event_type === "lifecycle") {
+        if (
+          declaredId !== undefined &&
+          (declaredId === null || declaredId !== accountKey(data.self_id))
+        ) {
+          Bot.makeLog("warn", "OneBotv11 连接声明的 Bot ID 不符", this.name)
+          return Bot.connections.terminate(ws, this)
+        }
+        if (data.sub_type === "disable") {
+          if (Bot.connections.get(ws, this, data.self_id)) Bot.connections.terminate(ws, this)
+          return
+        }
+        if ([undefined, "connect", "enable"].includes(data.sub_type)) {
+          data.raw = source
+          return this.connect(data, ws)
+        }
+        return
+      }
+      const bot = Bot.connections.get(ws, this, data.self_id)
+      if (!bot) return
+      data.bot = bot
+      data.self_id = bot.self_id
+      data.raw = source
+      switch (data.post_type) {
+        case "meta_event":
+          if (data.meta_event_type === "heartbeat") return this.heartbeat(data)
           break
-        case "lifecycle":
-          this.connect(data, ws)
-          break
-        default:
-          Bot.makeLog("warn", `未知消息：${logger.magenta(data.raw)}`, data.self_id)
+        case "message_sent":
+          data.post_type = "message"
+          data.message_sent = true
+          return this.makeMessage(data)
+        case "message":
+          return this.makeMessage(data)
+        case "notice":
+          return this.makeNotice(data)
+        case "request":
+          return this.makeRequest(data)
       }
-    }
-
-    message(data, ws) {
-      try {
-        data = {
-          ...JSON.parse(data),
-          raw: Bot.String(data),
-        }
-      } catch (err) {
-        return Bot.makeLog("error", ["解码数据失败", data, err])
-      }
-
-      if (data.post_type) {
-        if (data.meta_event_type !== "lifecycle" && !Bot.uin.includes(data.self_id)) {
-          Bot.makeLog("warn", `找不到对应Bot，忽略消息：${logger.magenta(data.raw)}`, data.self_id)
-          return false
-        }
-        data.bot = Bot[data.self_id]
-
-        switch (data.post_type) {
-          case "meta_event":
-            return this.makeMeta(data, ws)
-          case "message":
-            return this.makeMessage(data)
-          case "notice":
-            return this.makeNotice(data)
-          case "request":
-            return this.makeRequest(data)
-          case "message_sent":
-            data.post_type = "message"
-            return this.makeMessage(data)
-        }
-      } else if (data.echo) {
-        const cache = this.echo.get(data.echo)
-        if (cache) return cache.resolve(data)
-      }
-      Bot.makeLog("warn", `未知消息：${logger.magenta(data.raw)}`, data.self_id)
     }
 
     load() {
       if (!Array.isArray(Bot.wsf[this.path])) Bot.wsf[this.path] = []
-      Bot.wsf[this.path].push((ws, ...args) =>
-        ws.on("message", data => this.message(data, ws, ...args)),
-      )
+      Bot.wsf[this.path].push((ws, req) => {
+        const declaredId = headerValue(req, "x-self-id")
+        Bot.connections.open(ws, this, {
+          single: true,
+          heartbeat: 30000,
+          message: data => this.message(data, ws, declaredId),
+        })
+      })
     }
   })(),
 )

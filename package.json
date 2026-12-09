@@ -13,6 +13,7 @@
     "stop": "pm2 stop config/pm2.yaml",
     "restart": "pm2 restart config/pm2.yaml",
     "log": "pm2 log --lines 100",
+    "test:security": "node --test test/security/*.test.js",
     "lint": "git ls-files '*.js'|xargs prettier --write --list-different"
   },
   "dependencies": {

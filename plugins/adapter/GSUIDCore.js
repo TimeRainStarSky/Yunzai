@@ -1,3 +1,5 @@
+import { botKey } from "../../lib/security/identity.js"
+
 Bot.adapter.push(
   new (class GSUIDCoreAdapter {
     id = "GSUIDCore"
@@ -146,11 +148,11 @@ Bot.adapter.push(
       return { message_id: Date.now().toString(36) }
     }
 
-    pickFriend(id, user_id) {
+    pickFriend(id, user_id, bot = Bot.bots[id]) {
       const i = {
-        ...Bot[id].fl.get(user_id),
+        ...bot.fl.get(user_id),
         self_id: id,
-        bot: Bot[id],
+        bot,
         user_id: user_id,
       }
       return {
@@ -160,81 +162,87 @@ Bot.adapter.push(
       }
     }
 
-    pickMember(id, group_id, user_id) {
+    pickMember(id, group_id, user_id, bot = Bot.bots[id]) {
       const i = {
-        ...Bot[id].fl.get(user_id),
-        ...Bot[id].gml.get(group_id)?.get(user_id),
+        ...bot.fl.get(user_id),
+        ...bot.gml.get(group_id)?.get(user_id),
         self_id: id,
-        bot: Bot[id],
+        bot,
         group_id: group_id,
         user_id: user_id,
       }
       return {
-        ...this.pickFriend(id, user_id),
+        ...this.pickFriend(id, user_id, bot),
         ...i,
       }
     }
 
-    pickGroup(id, group_id) {
+    pickGroup(id, group_id, bot = Bot.bots[id]) {
       const i = {
-        ...Bot[id].gl.get(group_id),
+        ...bot.gl.get(group_id),
         self_id: id,
-        bot: Bot[id],
+        bot,
         group_id: group_id,
       }
       return {
         ...i,
         sendMsg: this.sendGroupMsg.bind(this, i),
-        pickMember: this.pickMember.bind(this, id, group_id),
+        pickMember: user_id => this.pickMember(id, group_id, user_id, bot),
       }
     }
 
     makeBot(data, ws) {
-      Bot[data.self_id] = {
-        adapter: this,
-        ws: ws,
-        get sendApi() {
-          return this.ws.sendMsg
-        },
-        uin: data.self_id,
-        bot_id: data.raw.bot_id,
-        bot_self_id: data.raw.bot_self_id,
-        stat: { start_time: Date.now() / 1000 },
-        version: {
-          id: this.id,
-          name: this.name,
-        },
-        pickFriend: this.pickFriend.bind(this, data.self_id),
-        get pickUser() {
-          return this.pickFriend
-        },
-        pickMember: this.pickMember.bind(this, data.self_id),
-        pickGroup: this.pickGroup.bind(this, data.self_id),
-        fl: new Map(),
-        gl: new Map(),
-        gml: new Map(),
-      }
-      data.bot = Bot[data.self_id]
-
+      const platform = botKey(data.raw.bot_id)
+      if (!platform || !data.raw.content.every(item => typeof item?.type === "string")) return
+      const registration = Bot.connections.reserve(
+        ws,
+        this,
+        data.self_id,
+        () => ({
+          adapter: this,
+          ws: ws,
+          get sendApi() {
+            return this.ws.sendMsg
+          },
+          uin: data.self_id,
+          bot_id: data.raw.bot_id,
+          bot_self_id: data.raw.bot_self_id,
+          stat: { start_time: Date.now() / 1000 },
+          version: {
+            id: this.id,
+            name: this.name,
+          },
+          pickFriend: user_id => this.pickFriend(data.self_id, user_id, registration.bot),
+          get pickUser() {
+            return this.pickFriend
+          },
+          pickMember: (group_id, user_id) =>
+            this.pickMember(data.self_id, group_id, user_id, registration.bot),
+          pickGroup: group_id => this.pickGroup(data.self_id, group_id, registration.bot),
+          fl: new Map(),
+          gl: new Map(),
+          gml: new Map(),
+        }),
+        `${this.path}/${platform}`,
+      )
+      if (!registration?.fresh || !Bot.connections.ready(ws, this, registration.bot)) return
       Bot.makeLog("mark", `${this.name}(${this.id}) 已连接`, data.self_id)
-      Bot.em(`connect.${data.self_id}`, data)
+      Bot.connections.dispatch(registration.bot, `connect.${data.self_id}`, {
+        self_id: data.self_id,
+      })
+      return registration.bot
     }
 
     message(raw, ws) {
-      try {
-        raw = JSON.parse(raw)
-      } catch (err) {
-        return Bot.makeLog("error", ["解码数据失败", raw, err])
-      }
+      raw = JSON.parse(raw)
+      if (!Array.isArray(raw?.content)) return
 
       const data = {
         raw,
         self_id: raw.bot_self_id,
         post_type: "message",
         message_id: raw.msg_id,
-        get user_id() {
-          return this.sender.user_id
-        },
+        user_id: raw.user_id,
         sender: {
           ...raw.sender,
           user_id: raw.user_id,
@@ -243,13 +251,9 @@ Bot.adapter.push(
         message: [],
         raw_message: "",
       }
-
-      if (Bot[data.self_id]) {
-        data.bot = Bot[data.self_id]
-        data.bot.ws = ws
-      } else {
-        this.makeBot(data, ws)
-      }
+      data.bot = Bot.connections.get(ws, this, data.self_id) || this.makeBot(data, ws)
+      if (!data.bot || data.bot.bot_id !== raw.bot_id) return
+      data.self_id = data.bot.self_id
 
       data.bot.fl.set(data.user_id, {
         ...data.bot.fl.get(data.user_id),
@@ -320,13 +324,16 @@ Bot.adapter.push(
         )
       }
 
-      Bot.em(`${data.post_type}.${data.message_type}`, data)
+      Bot.connections.dispatch(data.bot, `${data.post_type}.${data.message_type}`, data)
     }
 
     load() {
       if (!Array.isArray(Bot.wsf[this.path])) Bot.wsf[this.path] = []
-      Bot.wsf[this.path].push((ws, ...args) =>
-        ws.on("message", data => this.message(data, ws, ...args)),
+      Bot.wsf[this.path].push(ws =>
+        Bot.connections.open(ws, this, {
+          heartbeat: 30000,
+          message: data => this.message(data, ws),
+        }),
       )
     }
   })(),

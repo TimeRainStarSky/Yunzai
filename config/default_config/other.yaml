@@ -4,10 +4,12 @@ autoFriend: 1
 autoGroup: 0
 # 是否自动退群人数，当被好友拉进群时，群人数小于配置值自动退出， 默认50，0则不处理
 autoQuit: 50
-# 主人帐号
+# 兼容旧插件的主人通知账号列表；核心命令权限以 master 为准
 masterQQ:
   - "stdin"
-# Bot账号:主人帐号
+# 控制台：stdin:stdin。内置网络适配器：Adapter/Bot账号:主人账号
+# 多平台：Satori/平台/Bot账号 或 GSUIDCore/平台/Bot账号；OneBotv11 频道使用 OneBotv11/guild/Bot账号
+# 旧的纯数字 Bot账号:主人账号仅对 OneBotv11 的 QQ 账号继续生效
 master:
   - "stdin:stdin"
 

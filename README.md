@@ -145,6 +145,8 @@ bash <(curl -L https://raw.gitcode.com/TimeRainStarSky/Yunzai/raw/main/lib/tools
 
 未配置 `server.auth` 时，HTTP、HTTPS、WS 和 WSS 仅允许本机回环直连，请使用 `localhost` 或回环 IP。局域网、Docker 跨容器及经反向代理访问时，请在 `config/config/server.yaml` 中设置有效凭据，并使用 HTTPS 或 WSS。连接经代理或隧道转发后可能表现为回环直连，部署时应启用鉴权。
 
+升级或对外部署前，请阅读[安全部署与迁移](docs/security.md)。
+
 1. 推荐安装插件(可选)
 
 ```
@@ -259,7 +261,7 @@ ws://localhost:2536/GSUIDCore
 
 </details>
 
-3. 设置主人：发送 `#设置主人`，日志获取验证码并发送
+3. 设置主人：按[主人配置说明](docs/security.md#主人与本地控制台)编辑配置，或发送 `#设置主人` 后由本机控制台查看验证码。
 
 ## 开发文档
 

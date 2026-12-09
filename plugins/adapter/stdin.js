@@ -8,6 +8,7 @@ Bot.adapter.push(
     id = "stdin"
     name = "标准输入"
     path = "data/stdin/"
+    #localEvents = new WeakSet()
     catimg = file =>
       new Promise(resolve =>
         spawn("catimg", ["-l0", file], { stdio: "inherit" })
@@ -81,7 +82,20 @@ Bot.adapter.push(
       }
     }
 
-    message(msg) {
+    isLocalEvent(event) {
+      return this.#localEvents.has(event)
+    }
+
+    #emit(name, event) {
+      this.#localEvents.add(event)
+      try {
+        return Bot.em(name, event)
+      } finally {
+        this.#localEvents.delete(event)
+      }
+    }
+
+    #message(msg) {
       fs.appendFile(`${this.path}history`, `${Date.now().toString(36)}:${msg}\n`, "utf8")
       const data = {
         bot: Bot[this.id],
@@ -94,21 +108,26 @@ Bot.adapter.push(
         raw_message: msg,
       }
       Bot.makeLog("info", `系统消息: ${data.raw_message}`, this.id)
-      Bot.em(`${data.post_type}.${data.message_type}`, data)
+      this.#emit(`${data.post_type}.${data.message_type}`, data)
     }
 
     async load(force) {
-      if (!(process.stdin.isTTY || process.env.FORCE_TTY || force)) return
+      if (
+        Object.hasOwn(Bot.bots, this.id) ||
+        !(process.stdin.isTTY || process.env.FORCE_TTY || force)
+      )
+        return
 
       await Bot.mkdir(this.path)
-      Bot[this.id] = {
+      if (Object.hasOwn(Bot.bots, this.id)) return
+      const bot = {
         adapter: this,
         sdk: readline
           .createInterface({
             input: process.stdin,
             output: process.stderr,
           })
-          .on("line", data => this.message(String(data)))
+          .on("line", data => this.#message(String(data)))
           .on("close", Bot.exit.bind(Bot, 5)),
 
         uin: this.id,
@@ -140,7 +159,8 @@ Bot.adapter.push(
         },
         gml: new Map(),
       }
-      Bot[this.id].gml.set(this.id, Bot[this.id].fl)
+      if (!Bot.registerLocalConsole(this, bot)) return
+      bot.gml.set(this.id, bot.fl)
 
       try {
         Bot[this.id].sdk.history = (await fs.readFile(`${this.path}history`, "utf8"))
@@ -153,7 +173,7 @@ Bot.adapter.push(
       }
 
       Bot.makeLog("mark", `${this.name}(${this.id}) 已连接`, this.id)
-      Bot.em(`connect.${this.id}`, { self_id: this.id })
+      this.#emit(`connect.${this.id}`, { self_id: this.id })
     }
   })(),
 )
