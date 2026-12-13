@@ -160,3 +160,16 @@ test("只有独立、规范的单文件 GET/HEAD 能免凭据", () => {
   assert.equal(check("127.0.0.1", { auth, path: "/File/item", method: "POST" }).status, 401)
   assert.equal(check("127.0.0.1", { auth, path: "/File/item", upgrade: true }).status, 401)
 })
+
+test("普通 HTTP 不解析查询参数，WS Upgrade 保留路由参数", () => {
+  const path = "/health?mode=fast&mode=debug"
+  const options = { path, auth, headers: valid }
+  const http = check("192.0.2.4", options)
+  assert.equal(http.ok, true)
+  assert.equal(http.path, "/health")
+  assert.equal(http.query, undefined)
+
+  const ws = check("192.0.2.4", { ...options, upgrade: true })
+  assert.equal(ws.ok, true)
+  assert.deepEqual(ws.query.getAll("mode"), ["fast", "debug"])
+})
