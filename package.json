@@ -40,7 +40,7 @@
     "redis": "^4.7.1",
     "sequelize": "^6.37.8",
     "shotium": "npm:@pixel.js/shotium@^0.15.0",
-    "sqlite3": "npm:@karinjs/sqlite3@^0.4.3",
+    "sqlite3": "link:lib/modules/sqlite3",
     "strip-ansi": "^8.0.0",
     "ulid": "^3.0.2",
     "ws": "^8.23.4",

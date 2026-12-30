@@ -2,6 +2,33 @@ import cfg from "../../lib/config/config.js"
 import PluginsLoader from "../../lib/plugins/loader.js"
 import moment from "moment"
 
+const VALID_COUNT_SCOPE_RE = /^(?:total|(?:bot|user|group):.+)$/s
+const DAILY_SUFFIX_RE = /^(.+):(\d{4}:(?:0[1-9]|1[0-2]):(?:0[1-9]|[12]\d|3[01]))$/s
+const MONTHLY_SUFFIX_RE = /^(.+):(\d{4}:(?:0[1-9]|1[0-2]))$/s
+const YEARLY_SUFFIX_RE = /^(.+):(\d{4})$/s
+const CLEAN_SCAN_COUNT = 10000
+const CLEAN_DEL_BATCH = 1000
+
+const cleanState = {
+  stopped: false,
+  activePromise: null,
+  operations: new Set(),
+}
+
+function resolveMoment(input) {
+  if (
+    (typeof moment.isDayjs === "function" && moment.isDayjs(input)) ||
+    (typeof moment.isMoment === "function" && moment.isMoment(input)) ||
+    input instanceof Date ||
+    typeof input === "string" ||
+    typeof input === "number"
+  ) {
+    const m = moment(input)
+    if (m.isValid()) return m
+  }
+  return moment()
+}
+
 export class status extends plugin {
   constructor() {
     super({
@@ -13,8 +40,160 @@ export class status extends plugin {
           reg: "^#(状态|统计)",
           fnc: "status",
         },
+        {
+          reg: "^#清理(过期)?统计(数据)?$",
+          fnc: "cleanCount",
+          permission: "master",
+        },
       ],
     })
+  }
+
+  static buildCountRetention(
+    now,
+    { keepMsgTypes = Boolean(cfg.bot.msg_type_count), keepDays = cfg.bot.count_keep_days } = {},
+  ) {
+    const base = resolveMoment(now)
+    const tomorrow = base.clone().add(1, "day")
+    const days = new Set([tomorrow.format("YYYY:MM:DD")])
+    const dayCount = Math.max(3, Number(keepDays) || 3)
+    for (let i = 0; i < dayCount; i++) {
+      days.add(base.clone().subtract(i, "day").format("YYYY:MM:DD"))
+    }
+    const months = new Set([base.format("YYYY:MM"), tomorrow.format("YYYY:MM")])
+    const years = new Set([base.format("YYYY"), tomorrow.format("YYYY")])
+    return {
+      days,
+      month: base.format("YYYY:MM"),
+      months,
+      year: base.format("YYYY"),
+      years,
+      keepMsgTypes,
+    }
+  }
+
+  static isCountKeyRetained(key, retention) {
+    if (typeof key !== "string" || !key.startsWith("Yz:count:")) return true
+    const rest = key.slice(9)
+    const firstColon = rest.indexOf(":")
+    if (firstColon === -1) return false
+    const dir = rest.slice(0, firstColon)
+    if (dir !== "receive" && dir !== "send") return false
+
+    const afterDir = rest.slice(firstColon + 1)
+    const secondColon = afterDir.indexOf(":")
+    if (secondColon <= 0) return false
+    const msgType = afterDir.slice(0, secondColon)
+    if (!retention.keepMsgTypes && msgType !== "msg") return false
+
+    const scopeAndTime = afterDir.slice(secondColon + 1)
+    if (!scopeAndTime) return false
+
+    if (scopeAndTime.endsWith(":total")) {
+      const scope = scopeAndTime.slice(0, -6)
+      return VALID_COUNT_SCOPE_RE.test(scope)
+    }
+
+    let m = DAILY_SUFFIX_RE.exec(scopeAndTime)
+    if (m) {
+      return VALID_COUNT_SCOPE_RE.test(m[1]) && retention.days.has(m[2])
+    }
+
+    m = MONTHLY_SUFFIX_RE.exec(scopeAndTime)
+    if (m) {
+      const keepMonth = retention.months ? retention.months.has(m[2]) : m[2] === retention.month
+      return VALID_COUNT_SCOPE_RE.test(m[1]) && keepMonth
+    }
+
+    m = YEARLY_SUFFIX_RE.exec(scopeAndTime)
+    if (m) {
+      const keepYear = retention.years ? retention.years.has(m[2]) : m[2] === retention.year
+      return VALID_COUNT_SCOPE_RE.test(m[1]) && keepYear
+    }
+
+    return false
+  }
+
+  init() {
+    this.task = []
+    cleanState.stopped = false
+    this.addCleanup(this.stopCleanTask, this.restoreCleanTask)
+    const cron = cfg.bot.count_clean_cron ?? "0 5 0 * * *"
+    if (cron === false || cron === "false") return
+    for (const i of Array.isArray(cron) ? cron : [cron]) {
+      if (typeof i === "string" && i.trim()) {
+        this.task.push({
+          name: "清理过期统计数据",
+          cron: i.trim(),
+          fnc: () => this.runCleanExpiredCount(),
+        })
+      }
+    }
+  }
+
+  stopCleanTask() {
+    cleanState.stopped = true
+    return Promise.allSettled(cleanState.operations)
+  }
+
+  restoreCleanTask() {
+    cleanState.stopped = false
+  }
+
+  runCleanExpiredCount(now, retentionOpts) {
+    if (cleanState.stopped) return Promise.resolve({ scanned: 0, deleted: 0 })
+    if (cleanState.activePromise) return cleanState.activePromise
+    const op = this.clearExpiredCount(now, retentionOpts).finally(() => {
+      cleanState.operations.delete(op)
+      if (cleanState.activePromise === op) cleanState.activePromise = null
+    })
+    cleanState.activePromise = op
+    cleanState.operations.add(op)
+    return op
+  }
+
+  async clearExpiredCount(now, retentionOpts) {
+    const retention = status.buildCountRetention(now, retentionOpts)
+    const delFn =
+      typeof redis.unlink === "function" ? redis.unlink.bind(redis) : redis.del.bind(redis)
+    let cursor = 0
+    let scanned = 0
+    let deleted = 0
+    let batch = []
+
+    do {
+      if (cleanState.stopped) break
+      const reply = await redis.scan(cursor, {
+        MATCH: "Yz:count:*",
+        COUNT: CLEAN_SCAN_COUNT,
+      })
+      cursor = reply.cursor
+      for (const k of reply.keys) {
+        scanned++
+        if (!status.isCountKeyRetained(k, retention)) {
+          batch.push(k)
+          if (batch.length >= CLEAN_DEL_BATCH) {
+            deleted += Number(await delFn(batch)) || 0
+            batch = []
+            await new Promise(resolve => setImmediate(resolve))
+          }
+        }
+      }
+    } while (cursor != 0)
+
+    if (batch.length && !cleanState.stopped) {
+      deleted += Number(await delFn(batch)) || 0
+    }
+
+    if (deleted > 0 && typeof Bot === "object" && Bot.makeLog) {
+      Bot.makeLog("info", `已清理过期统计数据 ${deleted} 条（共扫描 ${scanned} 条）`, "状态统计")
+    }
+    return { scanned, deleted }
+  }
+
+  async cleanCount() {
+    const { scanned, deleted } = await this.runCleanExpiredCount()
+    return this.reply(`统计数据清理完成：共扫描 ${scanned} 条，已删除过期数据 ${deleted} 条`)
   }
 
   async status() {
@@ -89,12 +268,11 @@ export class status extends plugin {
           return ""
       }
     } else {
-      const d = moment()
+      const now = moment()
       for (let i = 0; i < 3; i++) {
-        date.push(d.format("YYYY MM DD").split(" "))
-        d.add(-86400000)
+        date.push(now.clone().subtract(i, "day").format("YYYY MM DD").split(" "))
       }
-      date.push([d.format("YYYY"), d.format("MM")], [d.format("YYYY")], ["total"])
+      date.push([now.format("YYYY"), now.format("MM")], [now.format("YYYY")], ["total"])
     }
 
     let msg = "消息统计"
@@ -130,7 +308,7 @@ export class status extends plugin {
         const key = `:${cmd["消息"]}:${i.key}:${d.join(":")}`
         d = d.join("-")
         if (d == "total") d = `总计 -------`
-        else d = `${d} ${"-".repeat(11 - d.length)}`
+        else d = `${d} ${"-".repeat(Math.max(0, 11 - d.length))}`
         const ret = await this.redis(i.type, key)
         msg += `\n${d} 收 ${ret.receive} 发 ${ret.send}`
       }

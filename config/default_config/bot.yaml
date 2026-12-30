@@ -34,6 +34,10 @@ file_to_url_time: 1
 file_to_url_times:
 # 消息类型统计
 msg_type_count: false
+# 定时清理过期统计数据cron表达式
+count_clean_cron: "0 5 0 * * *"
+# 按日统计数据保留天数 (最小为 3)
+count_keep_days: 3
 # 以/开头转为#
 /→#: true
 

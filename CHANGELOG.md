@@ -1,9 +1,13 @@
 # 3.1.4
 
 * 默认使用 Node.js 内置 `node:sqlite` 模拟全局 Redis（落盘至 `data/db/redis.sqlite`），免安装外部 Redis / Valkey 服务
-  * 完整兼容 String、Hash、List、Set、ZSet、`SCAN`、`multi` 原子事务与毫秒级 TTL 级联过期
-  * 首次启动若检测到原 Redis 服务在线，自动无损迁移全部键值与剩余过期时间（亦可执行 `pnpm redis:migrate` 手动迁移）
+  * 完整兼容 String、Hash、List、Set、ZSet、Bitmap、`SCAN`、`multi` 事务、`INFO` 监控及毫秒级 TTL 级联过期
+  * 首次启动自动检测在线 Redis 服务或本地 `dump.rdb` 快照，原子级无损迁移全部键值与剩余过期时间（亦可执行 `pnpm redis:migrate` 手动导入）
   * 支持在 `config/config/redis.yaml` 中设置 `listen: true` 开启本地 RESP2 TCP 兼容监听，或设置 `driver: redis` 切换外部 Redis 服务
+* 使用内置 `node:sqlite` 无缝替换 `sqlite3` 原生驱动（`lib/modules/sqlite3`），外部插件零改动直连 Sequelize 与 SQLite 数据库，彻底移除 `sqlite3` 外置原生编译依赖
+* 优化 `#状态` 统计逻辑并新增每日定时清理任务
+  * 修正 `dayjs` 兼容层不可变特性下 `#状态` 近 3 日重复显示当天数据，以及跨月/跨年初月度与年度统计日期偏移的问题
+  * 默认每日 `00:05:00` 自动扫描并清理不再计入统计的历史按日、按月、按年及旧版遗留 `Yz:count:*` 键值（亦支持主人发送 `#清理过期统计` 手动触发）
 
 # 3.1.3
 

@@ -1,0 +1,15 @@
+{
+  "name": "sqlite3",
+  "version": "5.1.7",
+  "description": "Built-in node:sqlite compatibility adapter for sqlite3 and Sequelize",
+  "main": "index.cjs",
+  "type": "module",
+  "exports": {
+    ".": {
+      "import": "./index.js",
+      "require": "./index.cjs",
+      "default": "./index.cjs"
+    },
+    "./package.json": "./package.json"
+  }
+}
