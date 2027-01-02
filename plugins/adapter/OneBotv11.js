@@ -1,4 +1,5 @@
 import cfg from "../../lib/config/config.js"
+import { addAbortListener } from "node:events"
 import path from "node:path"
 import { ulid } from "ulid"
 
@@ -9,22 +10,44 @@ Bot.adapter.push(
     path = this.name
     echo = new Map()
     timeout = 60000
+    supportsForwardAbort = true
 
     makeLog(msg) {
       return Bot.String(msg).replace(/base64:\/\/.*?(,|]|")/g, "base64://...$1")
     }
 
-    sendApi(data, ws, action, params = {}) {
+    sendApi(data, ws, action, params = {}, options) {
+      const signal = options?.signal
+      if (signal?.aborted) return Promise.reject(signal.reason)
       const echo = ulid()
       const request = { action, params, echo }
-      ws.sendMsg(request)
+      if (!signal) ws.sendMsg(request)
       const cache = Promise.withResolvers()
       this.echo.set(echo, cache)
       const timeout = setTimeout(() => {
         cache.reject(Bot.makeError("请求超时", request, { timeout: this.timeout }))
-        Bot.makeLog("error", ["请求超时", request], data.self_id)
-        ws.terminate()
+        if (!signal) {
+          Bot.makeLog("error", ["请求超时", request], data.self_id)
+          ws.terminate()
+        }
       }, this.timeout)
+      let listener
+      const cleanup = () => {
+        if (!this.echo.delete(echo)) return
+        clearTimeout(timeout)
+        listener?.[Symbol.dispose]()
+      }
+      if (signal) {
+        try {
+          listener = addAbortListener(signal, () => {
+            cleanup()
+            cache.reject(signal.reason)
+          })
+          ws.sendMsg(request)
+        } catch (error) {
+          cache.reject(error)
+        }
+      }
 
       return cache.promise
         .then(data => {
@@ -36,10 +59,7 @@ Bot.adapter.push(
               })
             : data
         })
-        .finally(() => {
-          clearTimeout(timeout)
-          this.echo.delete(echo)
-        })
+        .finally(cleanup)
     }
 
     async makeFile(file, opts) {
@@ -231,11 +251,13 @@ Bot.adapter.push(
       return msgs
     }
 
-    async getForwardMsg(data, message_id) {
+    async getForwardMsg(data, message_id, options) {
       const msgs = (
-        await data.bot.sendApi("get_forward_msg", {
-          message_id,
-        })
+        await data.bot.sendApi(
+          "get_forward_msg",
+          { message_id },
+          ...(options?.signal ? [options] : []),
+        )
       ).data?.messages
 
       for (const i of Array.isArray(msgs) ? msgs : [msgs])
